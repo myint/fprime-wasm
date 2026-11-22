@@ -171,6 +171,8 @@ dependencies = [
  "serde",
  "serde_json",
  "toml_edit",
+ "wasmparser",
+ "wat",
 ]
 
 [[package]]
@@ -374,6 +376,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rust-format",
+]
+
+[[package]]
+name = "roundtrip"
+version = "0.0.0"
+dependencies = [
+ "fprime-wasm",
+ "fprime_build",
+ "fprime_core",
+ "fprime_dictionary",
+ "fprime_test",
 ]
 
 [[package]]

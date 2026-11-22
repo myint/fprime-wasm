@@ -4,6 +4,7 @@ mod add;
 mod build;
 mod cargo;
 mod cli;
+mod decompile;
 mod dictionary;
 mod init;
 mod test;
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
         Command::Build(args) => build::run(&args),
         Command::Test(args) => test::run(&args),
         Command::Verify(args) => verify::run(&args),
+        Command::Decompile(args) => decompile::run(&args),
     };
 
     match result {

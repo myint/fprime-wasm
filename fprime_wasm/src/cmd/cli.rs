@@ -9,8 +9,8 @@ use std::path::PathBuf;
     name = "fprime-wasm",
     version,
     about = "Create and inspect F Prime Wasm sequence projects",
-    long_about = "Scaffold a crate of F Prime sequences, add sequences to it, and size a compiled \
-                  sequence against the on-board Wasm interpreter."
+    long_about = "Scaffold a crate of F Prime sequences, add sequences to it, size a compiled \
+                  sequence against the on-board Wasm interpreter, and decompile one back to Rust."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -29,6 +29,8 @@ pub enum Command {
     Test(Test),
     /// Load compiled sequences on the on-board interpreter and size them.
     Verify(Verify),
+    /// Turn a compiled sequence back into Rust.
+    Decompile(Decompile),
 }
 
 #[derive(Args)]
@@ -125,6 +127,26 @@ pub struct Verify {
     /// else a stock sequencer.
     #[arg(long, value_name = "PATH")]
     pub limits: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct Decompile {
+    /// The `.wasm` to decompile.
+    pub module: PathBuf,
+
+    /// The deployment's JSON dictionary, to name commands, channels and parameters.
+    /// Defaults to the one in the current sequence project.
+    #[arg(long, value_name = "PATH")]
+    pub dictionary: Option<PathBuf>,
+
+    /// The crate the output imports its dictionary API from (`use <crate>::*;`).
+    /// Defaults to the current sequence project's.
+    #[arg(long = "crate", value_name = "NAME")]
+    pub crate_name: Option<String>,
+
+    /// Where to write the Rust. Defaults to standard output.
+    #[arg(long, short, value_name = "PATH")]
+    pub output: Option<PathBuf>,
 }
 
 #[cfg(test)]

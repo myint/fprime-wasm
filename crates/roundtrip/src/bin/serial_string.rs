@@ -1,0 +1,403 @@
+//! Decompiled from `serial_string.wasm` by `fprime-wasm decompile`.
+//!
+//! Names, comments and the original structure are gone: what is here is what the
+//! module does, written back in the sequencing DSL.
+//!
+//! Not everything could be lifted:
+//! - a `serial_send` host call could not be lifted and is called directly
+#![no_std]
+#![no_main]
+
+use roundtrip::*;
+
+#[fprime_main]
+pub fn main() {
+    let mut v0: i32;
+    let mut v1: i32;
+    let mut v2: i32;
+    let v3: i32;
+    let v4: i32;
+    let v5: i32;
+    let v6: i32;
+    let v7: i32;
+    let v8: i32;
+    let mut v9: i32;
+    let mut v10: i32;
+    let mut v11: i32;
+    let v12: i32;
+    let v13: i32;
+    let mut v14: i32;
+    let mut v15: i32;
+    let mut v16: i32;
+    let mut v17: i32;
+    let mut v18: i32;
+    let v19: i32;
+    let v20: i32;
+    let v21: i32;
+    let v22: i32;
+    let v23: i32;
+    let v24: i32;
+    let mut v25: i32;
+    let mut v26: i32;
+    let mut v27: i32;
+    let v28: i32;
+    let v29: i32;
+    let mut v30: i32;
+    let mut v31: i32;
+    let mut __frame0 = [0u8; 186];
+    let serial_in_0 = serial_in!(String<40>, 0);
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 10, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 14, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 18, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 22, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 26, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 30, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 34, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 38, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 42, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 46, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 50, 0) };
+    unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 54, 0) };
+    unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 55, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 58, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 62, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 66, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 70, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 74, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 78, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 82, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 86, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 90, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 94, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 98, 0) };
+    unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 102, 0) };
+    unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 103, 0) };
+    unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 146, 0) };
+    let received = serial_in_0.recv_block();
+    if (received.len() as u16) >= 16 {
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 6, 0) };
+        unsafe {
+            __store::<u16>(
+                ((__frame0.as_mut_ptr() as i32 + 6 | 2) as u32) as usize,
+                (__wire::<_, 42>(&received, 2, 2, false) as i32) as u16,
+            )
+        };
+        let t0 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 6) } as i32;
+        if ((__frame0.as_mut_ptr() as i32
+            + 106
+            + (received.len() as u16 as u32 & 4_294_967_292) as i32) as u32)
+            > (__frame0.as_mut_ptr() as i32 + 110) as u32
+        {
+            let mut t1;
+            v0 = __frame0.as_mut_ptr() as i32 + 14;
+            v1 = __frame0.as_mut_ptr() as i32 + 106;
+            v2 = t0;
+            'l48: loop {
+                t1 = unsafe { __load::<u32>(((v0 + 4) as u32) as usize) } as i32;
+                unsafe {
+                    __store::<u32>((v1 as u32) as usize, v2 as u32 >> 16 | (t1 << 16) as u32)
+                };
+                if ((v1 + 8) as u32)
+                    < (__frame0.as_mut_ptr() as i32
+                        + 106
+                        + (received.len() as u16 as u32 & 4_294_967_292) as i32)
+                        as u32
+                {
+                    let t2 = v0 + 4;
+                    let t3 = v1 + 4;
+                    let t4 = t1;
+                    v0 = t2;
+                    v1 = t3;
+                    v2 = t4;
+                    continue 'l48;
+                }
+                break 'l48;
+            }
+            v3 = v0 + 4;
+            v4 = v1 + 4;
+            v5 = t1;
+        } else {
+            v3 = __frame0.as_mut_ptr() as i32 + 14;
+            v4 = __frame0.as_mut_ptr() as i32 + 106;
+            v5 = t0;
+        }
+        unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 2, 0) };
+        unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 0, 0) };
+        let t5 = unsafe { __load::<u8>((v3 as u32) as usize + 4) } as i32;
+        unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 2, t5 as u8) };
+        let t6 = unsafe { __load::<u8>((v3 as u32) as usize + 5) } as i32;
+        unsafe {
+            __store::<u32>(
+                (v4 as u32) as usize,
+                ((t5 & 255) + (t6 << 8) << 16 | (v5 as u32 >> 16) as i32) as u32,
+            )
+        };
+        v6 = __frame0.as_mut_ptr() as i32
+            + 106
+            + (received.len() as u16 as u32 & 4_294_967_292) as i32;
+        v7 = __frame0.as_mut_ptr() as i32
+            + 16
+            + (received.len() as u16 as u32 & 4_294_967_292) as i32;
+        v8 = (received.len() as u16 as u32 & 3) as i32;
+    } else {
+        v6 = __frame0.as_mut_ptr() as i32 + 106;
+        v7 = __frame0.as_mut_ptr() as i32 + 16;
+        v8 = received.len() as u16 as i32;
+    }
+    if (v6 as u32) < (v6 + v8) as u32 {
+        if v8 & 7 == 0 {
+            v12 = v6;
+            v13 = v7;
+        } else {
+            v9 = v6;
+            v10 = v7;
+            v11 = v8 & 7;
+            'l54: loop {
+                let t7 = unsafe { __load::<u8>((v10 as u32) as usize) } as i32;
+                unsafe { __store::<u8>((v9 as u32) as usize, t7 as u8) };
+                if v11 + -1 != 0 {
+                    let t8 = v9 + 1;
+                    let t9 = v10 + 1;
+                    let t10 = v11 + -1;
+                    v9 = t8;
+                    v10 = t9;
+                    v11 = t10;
+                    continue 'l54;
+                }
+                break 'l54;
+            }
+            v12 = v9 + 1;
+            v13 = v10 + 1;
+        }
+        if ((v8 + -1) as u32) >= 7 {
+            v14 = v12;
+            v15 = v13;
+            'l55: loop {
+                let t11 = unsafe { __load::<u8>((v15 as u32) as usize) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize, t11 as u8) };
+                let t12 = unsafe { __load::<u8>((v15 as u32) as usize + 1) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize + 1, t12 as u8) };
+                let t13 = unsafe { __load::<u8>((v15 as u32) as usize + 2) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize + 2, t13 as u8) };
+                let t14 = unsafe { __load::<u8>((v15 as u32) as usize + 3) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize + 3, t14 as u8) };
+                let t15 = unsafe { __load::<u8>((v15 as u32) as usize + 4) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize + 4, t15 as u8) };
+                let t16 = unsafe { __load::<u8>((v15 as u32) as usize + 5) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize + 5, t16 as u8) };
+                let t17 = unsafe { __load::<u8>((v15 as u32) as usize + 6) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize + 6, t17 as u8) };
+                let t18 = unsafe { __load::<u8>((v15 as u32) as usize + 7) } as i32;
+                unsafe { __store::<u8>((v14 as u32) as usize + 7, t18 as u8) };
+                if v14 + 8 != v6 + v8 {
+                    let t19 = v14 + 8;
+                    let t20 = v15 + 8;
+                    v14 = t19;
+                    v15 = t20;
+                    continue 'l55;
+                }
+                break 'l55;
+            }
+        }
+    }
+    if !received.is_empty() {
+        let t21 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 106) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 146, t21 as u32) };
+        let t22 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 110) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 150, t22 as u32) };
+        let t23 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 114) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 154, t23 as u32) };
+        let t24 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 118) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 158, t24 as u32) };
+        let t25 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 122) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 162, t25 as u32) };
+        let t26 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 126) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 166, t26 as u32) };
+        let t27 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 130) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 170, t27 as u32) };
+        let t28 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 134) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 174, t28 as u32) };
+        let t29 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 138) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 178, t29 as u32) };
+        let t30 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 142) } as i32;
+        unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 182, t30 as u32) };
+        unsafe {
+            __store::<u16>(
+                __frame0.as_mut_ptr() as usize + 62,
+                (received.len() as u16).swap_bytes(),
+            )
+        };
+        if (received.len() as u16) >= 16 {
+            unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 64, (t21 & 255) as u8) };
+            unsafe {
+                __store::<u8>(
+                    __frame0.as_mut_ptr() as usize + 65,
+                    (t21 as u32 >> 8 & 255) as u8,
+                )
+            };
+            unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 6, 0) };
+            unsafe {
+                __store::<u16>(
+                    ((__frame0.as_mut_ptr() as i32 + 6 | 2) as u32) as usize,
+                    (t21 as u32 >> 16 & 255 | (t21 as u32 >> 24 & 255) << 8) as u16,
+                )
+            };
+            let t31 = unsafe { __load::<u32>(__frame0.as_mut_ptr() as usize + 6) } as i32;
+            if ((__frame0.as_mut_ptr() as i32
+                + 66
+                + (received.len() as u16 as u32 + 4_294_967_294 & 4_294_967_292) as i32)
+                as u32)
+                > (__frame0.as_mut_ptr() as i32 + 70) as u32
+            {
+                let mut t32;
+                v16 = __frame0.as_mut_ptr() as i32 + 146;
+                v17 = __frame0.as_mut_ptr() as i32 + 66;
+                v18 = t31;
+                'l84: loop {
+                    t32 = unsafe { __load::<u32>(((v16 + 4) as u32) as usize) } as i32;
+                    unsafe {
+                        __store::<u32>((v17 as u32) as usize, v18 as u32 >> 16 | (t32 << 16) as u32)
+                    };
+                    if ((v17 + 8) as u32)
+                        < (__frame0.as_mut_ptr() as i32
+                            + 66
+                            + (received.len() as u16 as u32 + 4_294_967_294 & 4_294_967_292) as i32)
+                            as u32
+                    {
+                        let t33 = v16 + 4;
+                        let t34 = v17 + 4;
+                        let t35 = t32;
+                        v16 = t33;
+                        v17 = t34;
+                        v18 = t35;
+                        continue 'l84;
+                    }
+                    break 'l84;
+                }
+                v19 = v16 + 4;
+                v20 = v17 + 4;
+                v21 = t32;
+            } else {
+                v19 = __frame0.as_mut_ptr() as i32 + 146;
+                v20 = __frame0.as_mut_ptr() as i32 + 66;
+                v21 = t31;
+            }
+            unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 2, 0) };
+            unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 0, 0) };
+            let t36 = unsafe { __load::<u8>((v19 as u32) as usize + 4) } as i32;
+            unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 2, t36 as u8) };
+            let t37 = unsafe { __load::<u8>((v19 as u32) as usize + 5) } as i32;
+            unsafe {
+                __store::<u32>(
+                    (v20 as u32) as usize,
+                    ((t36 & 255) + (t37 << 8) << 16 | (v21 as u32 >> 16) as i32) as u32,
+                )
+            };
+            v22 = __frame0.as_mut_ptr() as i32
+                + 66
+                + (received.len() as u16 as u32 + 4_294_967_294 & 4_294_967_292) as i32;
+            v23 = __frame0.as_mut_ptr() as i32
+                + 148
+                + (received.len() as u16 as u32 + 4_294_967_294 & 4_294_967_292) as i32;
+            v24 = (received.len() as u16 as u32 + 4_294_967_294 & 3) as i32;
+        } else {
+            v22 = __frame0.as_mut_ptr() as i32 + 64;
+            v23 = __frame0.as_mut_ptr() as i32 + 146;
+            v24 = received.len() as u16 as i32;
+        }
+        if (v22 as u32) < (v22 + v24) as u32 {
+            if v24 & 7 == 0 {
+                v28 = v22;
+                v29 = v23;
+            } else {
+                v25 = v22;
+                v26 = v23;
+                v27 = v24 & 7;
+                'l90: loop {
+                    let t38 = unsafe { __load::<u8>((v26 as u32) as usize) } as i32;
+                    unsafe { __store::<u8>((v25 as u32) as usize, t38 as u8) };
+                    if v27 + -1 != 0 {
+                        let t39 = v25 + 1;
+                        let t40 = v26 + 1;
+                        let t41 = v27 + -1;
+                        v25 = t39;
+                        v26 = t40;
+                        v27 = t41;
+                        continue 'l90;
+                    }
+                    break 'l90;
+                }
+                v28 = v25 + 1;
+                v29 = v26 + 1;
+            }
+            if ((v24 + -1) as u32) >= 7 {
+                v30 = v28;
+                v31 = v29;
+                'l91: loop {
+                    let t42 = unsafe { __load::<u8>((v31 as u32) as usize) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize, t42 as u8) };
+                    let t43 = unsafe { __load::<u8>((v31 as u32) as usize + 1) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize + 1, t43 as u8) };
+                    let t44 = unsafe { __load::<u8>((v31 as u32) as usize + 2) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize + 2, t44 as u8) };
+                    let t45 = unsafe { __load::<u8>((v31 as u32) as usize + 3) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize + 3, t45 as u8) };
+                    let t46 = unsafe { __load::<u8>((v31 as u32) as usize + 4) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize + 4, t46 as u8) };
+                    let t47 = unsafe { __load::<u8>((v31 as u32) as usize + 5) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize + 5, t47 as u8) };
+                    let t48 = unsafe { __load::<u8>((v31 as u32) as usize + 6) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize + 6, t48 as u8) };
+                    let t49 = unsafe { __load::<u8>((v31 as u32) as usize + 7) } as i32;
+                    unsafe { __store::<u8>((v30 as u32) as usize + 7, t49 as u8) };
+                    if v30 + 8 != v22 + v24 {
+                        let t50 = v30 + 8;
+                        let t51 = v31 + 8;
+                        v30 = t50;
+                        v31 = t51;
+                        continue 'l91;
+                    }
+                    break 'l91;
+                }
+            }
+        }
+        unsafe {
+            serial_send(
+                0,
+                __frame0.as_mut_ptr() as i32 + 62,
+                (received.len() as u16 as u32 + 2) as i32,
+            )
+        };
+    }
+}
+
+#[link(wasm_import_module = "fprime_v1")]
+unsafe extern "C" {
+    fn serial_send(a0: i32, a1: i32, a2: i32);
+}
+
+/// Linear memory the decompiler could not follow, read and written as is.
+unsafe fn __load<T>(address: usize) -> T {
+    unsafe { core::ptr::read_unaligned(address as *const T) }
+}
+
+unsafe fn __store<T>(address: usize, value: T) {
+    unsafe { core::ptr::write_unaligned(address as *mut T, value) }
+}
+
+/// `len` bytes at `offset` of `value`'s wire form, as an integer.
+fn __wire<T: Serializable, const N: usize>(
+    value: &T,
+    offset: usize,
+    len: usize,
+    big_endian: bool,
+) -> u64 {
+    let mut bytes = [0u8; N];
+    value.serialize_to(&mut bytes, &mut 0);
+    let mut out = 0u64;
+    for i in 0..len {
+        let byte = bytes[offset + if big_endian { i } else { len - 1 - i }];
+        out = (out << 8) | u64::from(byte);
+    }
+    out
+}

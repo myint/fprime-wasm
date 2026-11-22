@@ -92,7 +92,7 @@ fn install(root: &Path, source: &Path) -> Result<PathBuf> {
 }
 
 /// A `.json` already sitting in the project's dictionary directory.
-fn existing(root: &Path) -> Option<PathBuf> {
+pub fn existing(root: &Path) -> Option<PathBuf> {
     let directory = root.join(DICTIONARY_DIR);
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(&directory)
         .ok()?

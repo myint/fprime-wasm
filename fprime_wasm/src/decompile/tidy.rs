@@ -1,0 +1,442 @@
+//! Turn the executor's output into code a person would write.
+//!
+//! The executor emits one labeled block per Wasm block and a `break` per branch, which is
+//! faithful and unreadable. These passes rewrite `if c { break 'b } rest` into
+//! `if !c { rest }`, drop blocks nothing breaks out of, and remove the stores and
+//! temporaries that only fed values the executor already folded.
+
+use super::ast::*;
+use super::sym::{self, S, Sym, VarId};
+use std::collections::{HashMap, HashSet};
+
+/// Replace each [`Stmt::Edge`] with the assignments it carries.
+pub fn expand_edges(body: &mut Vec<Stmt>, edges: &[Vec<Stmt>]) {
+    let mut out = Vec::with_capacity(body.len());
+    for mut stmt in body.drain(..) {
+        if let Stmt::Edge(e) = stmt {
+            let mut carried = edges[e].clone();
+            expand_edges(&mut carried, edges);
+            out.extend(carried);
+            continue;
+        }
+        for child in stmt.children_mut() {
+            expand_edges(child, edges);
+        }
+        out.push(stmt);
+    }
+    *body = out;
+}
+
+/// `memory` is the linear memory the module declares, in bytes: a store past it traps,
+/// which is something the sequence does, not a value to fold away.
+pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
+    for _ in 0..8 {
+        let before = format!("{body:?}");
+        simplify(body);
+        dead_stores(body, calls, memory);
+        dead_vars(body, calls);
+        if format!("{body:?}") == before {
+            break;
+        }
+    }
+    finish_loops(body);
+    // `return;` at the very end of a function says nothing.
+    while matches!(body.last(), Some(Stmt::Return(r)) if r.is_empty()) {
+        body.pop();
+    }
+}
+
+/// A Rust `loop` repeats at its end: drop the `continue` that says so.
+fn finish_loops(stmts: &mut [Stmt]) {
+    for stmt in stmts {
+        if let Stmt::Loop(label, inner) = stmt {
+            strip_tail(inner, *label, true);
+        }
+        for child in stmt.children_mut() {
+            finish_loops(child);
+        }
+    }
+}
+
+fn mentions_label(stmts: &[Stmt], label: LabelId) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Break(l) | Stmt::Continue(l) => *l == label,
+        other => other.children().iter().any(|c| mentions_label(c, label)),
+    })
+}
+
+fn continues(stmts: &[Stmt], label: LabelId) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Continue(l) => *l == label,
+        other => other.children().iter().any(|c| continues(c, label)),
+    })
+}
+
+/// Remove `break 'label` where it is the last thing before the end of the labeled body
+/// anyway.
+fn strip_tail(stmts: &mut Vec<Stmt>, label: LabelId, continuing: bool) {
+    let target = |s: &Stmt| match s {
+        Stmt::Break(l) => !continuing && *l == label,
+        Stmt::Continue(l) => continuing && *l == label,
+        _ => false,
+    };
+    if stmts.last().is_some_and(target) {
+        stmts.pop();
+        return;
+    }
+    if let Some(last) = stmts.last_mut() {
+        match last {
+            Stmt::If(_, a, b) => {
+                strip_tail(a, label, continuing);
+                strip_tail(b, label, continuing);
+            }
+            Stmt::Block(_, body) => strip_tail(body, label, continuing),
+            Stmt::Match(_, arms, default) => {
+                for (_, arm) in arms {
+                    strip_tail(arm, label, continuing);
+                }
+                strip_tail(default, label, continuing);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ends_with_break(stmts: &[Stmt], label: LabelId) -> bool {
+    matches!(stmts.last(), Some(Stmt::Break(l)) if *l == label)
+}
+
+/// [`hoist_else`] here and in the arms of a trailing `if`, which end where the
+/// labeled body ends.
+fn hoist_tail(body: &mut Vec<Stmt>, label: LabelId) -> bool {
+    let mut changed = hoist_else(body, label);
+    if let Some(Stmt::If(_, a, b)) = body.last_mut() {
+        changed |= hoist_tail(a, label);
+        changed |= hoist_tail(b, label);
+    }
+    changed
+}
+
+/// `if c { …; break 'l } rest` inside `'l` is `if c { … } else { rest }`.
+fn hoist_else(body: &mut Vec<Stmt>, label: LabelId) -> bool {
+    for i in 0..body.len() {
+        if i + 1 >= body.len() {
+            break;
+        }
+        let Stmt::If(_, then, els) = &body[i] else {
+            continue;
+        };
+        if !els.is_empty() || !ends_with_break(then, label) {
+            continue;
+        }
+        let rest: Vec<Stmt> = body.drain(i + 1..).collect();
+        let Stmt::If(c, mut then, _) = body.pop().expect("the if") else {
+            unreachable!()
+        };
+        then.pop();
+        body.push(if then.is_empty() {
+            Stmt::If(sym::eqz(c), rest, vec![])
+        } else {
+            Stmt::If(c, then, rest)
+        });
+        return true;
+    }
+    false
+}
+
+fn simplify(body: &mut Vec<Stmt>) {
+    let mut out: Vec<Stmt> = Vec::with_capacity(body.len());
+    for stmt in body.drain(..) {
+        if out.last().is_some_and(Stmt::diverges) {
+            // Unreachable.
+            break;
+        }
+        match stmt {
+            Stmt::Block(label, mut inner) => {
+                simplify(&mut inner);
+                loop {
+                    strip_tail(&mut inner, label, false);
+                    if !hoist_tail(&mut inner, label) {
+                        break;
+                    }
+                    simplify(&mut inner);
+                }
+                if mentions_label(&inner, label) {
+                    out.push(Stmt::Block(label, inner));
+                } else {
+                    out.extend(inner);
+                }
+            }
+            Stmt::Loop(label, mut inner) => {
+                simplify(&mut inner);
+                // The trailing `continue` stays until [`finish_loops`]: it is what says
+                // this repeats.
+                if continues(&inner, label) {
+                    out.push(Stmt::Loop(label, inner));
+                } else {
+                    // Never repeats: a block, which may simplify further.
+                    let mut block = vec![Stmt::Block(label, inner)];
+                    simplify(&mut block);
+                    out.extend(block);
+                }
+            }
+            Stmt::If(c, mut a, mut b) => {
+                simplify(&mut a);
+                simplify(&mut b);
+                if a.is_empty() && b.is_empty() {
+                    continue;
+                }
+                if a.is_empty() {
+                    out.push(Stmt::If(sym::eqz(c), b, a));
+                } else if b.is_empty()
+                    && let [Stmt::If(c2, inner, e2)] = a.as_slice()
+                    && e2.is_empty()
+                {
+                    // `if a { if b { x } }` is `if a && b { x }`.
+                    let both = sym::bin(
+                        super::module::Ty::I32,
+                        super::module::BinOp::And,
+                        sym::truthy(c),
+                        sym::truthy(c2.clone()),
+                    );
+                    out.push(Stmt::If(both, inner.clone(), vec![]));
+                } else {
+                    out.push(Stmt::If(c, a, b));
+                }
+            }
+            Stmt::Match(s, arms, mut default) => {
+                let arms = arms
+                    .into_iter()
+                    .map(|(cases, mut arm)| {
+                        simplify(&mut arm);
+                        (cases, arm)
+                    })
+                    .collect();
+                simplify(&mut default);
+                out.push(Stmt::Match(s, arms, default));
+            }
+            Stmt::Assign(v, value) if *value == Sym::Var(v, value.ty()) => {}
+            other => out.push(other),
+        }
+    }
+    *body = out;
+}
+
+// ---------------------------------------------------------------------------------------
+// Visiting values
+
+/// Every value a statement uses directly (not those of nested statements).
+pub fn values(stmt: &Stmt, calls: &[HostCall], f: &mut dyn FnMut(&S)) {
+    match stmt {
+        Stmt::Let(_, v) | Stmt::Assign(_, v) | Stmt::Exit(v) | Stmt::GlobalSet(_, v) => f(v),
+        Stmt::Load(_, place, _) => place_values(place, f),
+        Stmt::Store(place, _, _, v) => {
+            place_values(place, f);
+            f(v);
+        }
+        Stmt::If(c, ..) | Stmt::Match(c, ..) => f(c),
+        Stmt::Return(vs) | Stmt::Call(_, vs, _) | Stmt::Intrinsic(_, _, vs) => {
+            vs.iter().for_each(&mut *f)
+        }
+        Stmt::Host(c) => host_values(&calls[*c].kind, f),
+        _ => {}
+    }
+}
+
+fn place_values(place: &Place, f: &mut dyn FnMut(&S)) {
+    if let Place::Dyn(p, _) = place {
+        f(p);
+    }
+}
+
+pub fn host_values(kind: &HostKind, f: &mut dyn FnMut(&S)) {
+    fn arg(a: &Arg, f: &mut dyn FnMut(&S)) {
+        match a {
+            Arg::Lit(_) | Arg::Str(_) | Arg::Enum(..) => {}
+            Arg::Sym(s, _) => f(s),
+            Arg::Array(items) => items.iter().for_each(|i| arg(i, f)),
+            Arg::Struct(_, fields) => fields.iter().for_each(|(_, i)| arg(i, f)),
+            Arg::Cond(c, a, b) => {
+                f(c);
+                arg(a, f);
+                arg(b, f);
+            }
+        }
+    }
+    match kind {
+        HostKind::Command { args, .. } => args.iter().for_each(|a| arg(a, f)),
+        HostKind::RawCommand(bytes) => bytes.iter().for_each(&mut *f),
+        HostKind::Sleep { us, .. } => f(us),
+        HostKind::SerialSend { port, value, .. } => {
+            f(port);
+            value.iter().for_each(&mut *f);
+        }
+        HostKind::SerialRecv { port, .. } => f(port),
+        HostKind::Raw { args, .. } => args.iter().for_each(&mut *f),
+        _ => {}
+    }
+}
+
+pub fn walk(stmts: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
+    for s in stmts {
+        f(s);
+        for child in s.children() {
+            walk(child, f);
+        }
+    }
+}
+
+fn retain_deep(stmts: &mut Vec<Stmt>, keep: &dyn Fn(&Stmt) -> bool) {
+    stmts.retain(keep);
+    for s in stmts.iter_mut() {
+        for child in s.children_mut() {
+            retain_deep(child, keep);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Dead code
+
+/// A byte range of memory a statement reads or writes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Span {
+    Abs(u32, u32),
+    Frame(u32, i32, i32),
+    /// Anywhere.
+    Any,
+}
+
+impl Span {
+    fn of(place: &Place, bytes: u32) -> Span {
+        match place {
+            Place::Abs(a) => Span::Abs(*a, a + bytes),
+            Place::Frame(f, o) => Span::Frame(*f, *o, o + bytes as i32),
+            Place::Dyn(..) => Span::Any,
+        }
+    }
+
+    fn overlaps(&self, other: &Span) -> bool {
+        match (self, other) {
+            (Span::Any, _) | (_, Span::Any) => true,
+            (Span::Abs(a, b), Span::Abs(c, d)) => a < d && c < b,
+            (Span::Frame(f, a, b), Span::Frame(g, c, d)) => f == g && a < d && c < b,
+            _ => false,
+        }
+    }
+}
+
+/// Liveness over variables and memory together: a load is live if its variable is read
+/// by something live, a store if a live load reads its bytes, and what a live statement
+/// reads is live in turn. Everything else is what the executor already folded.
+fn dead_stores(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
+    let mut live_vars: HashSet<VarId> = HashSet::new();
+    let mut reads: Vec<Span> = Vec::new();
+    let mut escaped: HashSet<u32> = HashSet::new();
+
+    fn note(s: &S, vars: &mut HashSet<VarId>, escaped: &mut HashSet<u32>) -> bool {
+        let mut grew = false;
+        s.walk(&mut |v| match v {
+            Sym::Var(id, _) => grew |= vars.insert(*id),
+            Sym::Sp(f, _) => grew |= escaped.insert(*f),
+            _ => {}
+        });
+        grew
+    }
+
+    // Roots: whatever is not a binding, a load or a store.
+    walk(body, &mut |stmt| match stmt {
+        Stmt::Let(..) | Stmt::Assign(..) | Stmt::Load(..) | Stmt::Store(..) => {}
+        other => values(other, calls, &mut |s| {
+            note(s, &mut live_vars, &mut escaped);
+        }),
+    });
+
+    let store_live = |place: &Place, bytes: u32, reads: &[Span], escaped: &HashSet<u32>| {
+        if let Place::Abs(a) = place
+            && u64::from(*a) + u64::from(bytes) > memory
+        {
+            return true;
+        }
+        let span = Span::of(place, bytes);
+        if let Span::Frame(f, ..) = span
+            && escaped.contains(&f)
+        {
+            return true;
+        }
+        matches!(place, Place::Dyn(..)) || reads.iter().any(|r| r.overlaps(&span))
+    };
+
+    loop {
+        let mut grew = false;
+        walk(body, &mut |stmt| match stmt {
+            Stmt::Let(v, value) | Stmt::Assign(v, value) if live_vars.contains(v) => {
+                grew |= note(value, &mut live_vars, &mut escaped);
+            }
+            Stmt::Load(v, place, kind) if live_vars.contains(v) => {
+                let span = Span::of(place, kind.bytes);
+                if !reads.contains(&span) {
+                    reads.push(span);
+                    grew = true;
+                }
+                if let Place::Dyn(p, _) = place {
+                    grew |= note(p, &mut live_vars, &mut escaped);
+                }
+            }
+            Stmt::Store(place, _, bytes, value) if store_live(place, *bytes, &reads, &escaped) => {
+                grew |= note(value, &mut live_vars, &mut escaped);
+                if let Place::Dyn(p, _) = place {
+                    grew |= note(p, &mut live_vars, &mut escaped);
+                }
+            }
+            _ => {}
+        });
+        if !grew {
+            break;
+        }
+    }
+
+    retain_deep(body, &|stmt| match stmt {
+        Stmt::Let(v, _) | Stmt::Assign(v, _) | Stmt::Load(v, ..) => live_vars.contains(v),
+        Stmt::Store(place, _, bytes, _) => store_live(place, *bytes, &reads, &escaped),
+        _ => true,
+    });
+}
+
+/// Count how often each variable is read.
+pub fn var_uses(body: &[Stmt], calls: &[HostCall]) -> HashMap<VarId, usize> {
+    let mut uses: HashMap<VarId, usize> = HashMap::new();
+    walk(body, &mut |stmt| {
+        values(stmt, calls, &mut |s| {
+            s.walk(&mut |v| {
+                if let Sym::Var(id, _) = v {
+                    *uses.entry(*id).or_default() += 1;
+                }
+            })
+        })
+    });
+    uses
+}
+
+/// Drop bindings and assignments of variables nothing reads.
+fn dead_vars(body: &mut Vec<Stmt>, calls: &[HostCall]) {
+    loop {
+        let uses = var_uses(body, calls);
+        let read = |v: &VarId| uses.get(v).copied().unwrap_or(0) > 0;
+        let before = count(body);
+        retain_deep(body, &|stmt| match stmt {
+            Stmt::Let(v, _) | Stmt::Load(v, ..) | Stmt::Assign(v, _) => read(v),
+            Stmt::Intrinsic(Some(v), "memory_size", _) => read(v),
+            _ => true,
+        });
+        if count(body) == before {
+            return;
+        }
+    }
+}
+
+fn count(body: &[Stmt]) -> usize {
+    let mut n = 0;
+    walk(body, &mut |_| n += 1);
+    n
+}

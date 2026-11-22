@@ -112,6 +112,67 @@ under `modules` with the same figures the tables show. `limits` echoes
 `sequencer.toml` whole, `stackSize` included — it is the configuration, not a
 measurement.
 
+## `decompile`
+
+```shell
+fprime-wasm decompile target/wasm32v1-none/release/worker.wasm
+```
+
+Turns a compiled sequence back into Rust, in the sequencing DSL it was written in.
+A module keeps no names, but it keeps everything it says to the spacecraft: each
+command is an encoded `Fw::ComBuffer`, each channel and parameter read names its
+id, each event carries its message. Read against the deployment's dictionary,
+those come back as the calls the source made:
+
+```rust
+#[fprime_main]
+pub fn main() {
+    set_fail_mode(FailMode::Permissive);
+    let serial_in_0 = serial_in!(u32, 0);
+    let serial_out_0 = serial_out!(u32, 0);
+    loop {
+        let received = serial_in_0.recv_block();
+        let time = now();
+        let response = CdhCore.cmdDisp.CMD_NO_OP();
+        let (events_dropped, _) = CdhCore.events.EventsDropped();
+        let instruction_fuel = Ref.wasmSeq.INSTRUCTION_FUEL();
+        if response == CmdResponse::Ok {
+            message(EventSeverity::ActivityHigh, "handled a request");
+        } else {
+            message(EventSeverity::WarningHi, "the dispatcher refused a no-op");
+        }
+        rsleep(1_000_000);
+        let time_1 = now();
+        serial_out_0.send(time_1.seconds + (instruction_fuel as u32 + (received + events_dropped as u32)) - time.seconds);
+    }
+}
+```
+
+Inside a sequence project the project's dictionary and crate name are the
+defaults; elsewhere pass `--dictionary <path>` and `--crate <name>`. `-o <path>`
+writes the source to a file, for example `src/bin/<name>.rs` to build it again.
+
+The module is walked symbolically rather than pattern-matched, so it does not
+matter how the optimiser spelled a command or a field read. Library code (the
+deserialisers, `memcpy`, the checks a DSL call makes for you) is folded away, and
+a checked command's `CmdFailed` panic becomes the plain call it came from.
+
+What does not come back:
+
+* Names. A value read from a channel or parameter is named after it; everything
+  else is `t0`, `v0`, and so on.
+* Structure the compiler removed. Helper functions are inlined, `if`s may be
+  reordered, a loop with a fixed trip count comes back unrolled, and struct
+  literals list their fields in wire order.
+* A serial port's type, beyond what its width and the library's checks show: an
+  integer of that width, a `String<N>`, or otherwise `[u8; N]`.
+* Messages formatted at run time (`print_message!`), and anything else the
+  decompiler cannot follow. Those are kept as `unsafe` reads and writes of
+  linear memory, and listed at the top of the output.
+
+Release builds decompile best, since that is where the constants have been
+folded. A `--debug` build comes back mostly as low-level code.
+
 ## `sequencer.toml`
 
 `init` writes one at the crate root, holding the limits `verify` sizes against

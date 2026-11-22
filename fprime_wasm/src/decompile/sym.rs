@@ -1,0 +1,930 @@
+//! Symbolic values: what the decompiler knows about a Wasm value at a point in the program.
+//!
+//! Every constructor here folds what it can, so a value is always in a simplest-known
+//! form. The folding that matters most is byte-swap recognition: F´ serialises big-endian
+//! and Wasm is little-endian, so every value read from or written to a host buffer passes
+//! through an idiom LLVM spells half a dozen ways (`rotr`/`xor`/`and`, `shl`/`shr_u`/`or`,
+//! …). Rather than match those spellings, [`view`] tracks which source byte ends up in
+//! each result byte, and a value whose bytes are a reversed copy of one source becomes
+//! [`Sym::Bswap`] — whatever instructions computed it.
+
+use super::module::{BinOp, Ty, UnOp};
+use std::rc::Rc;
+
+pub type S = Rc<Sym>;
+
+/// Identifies a decompiler variable: a temporary, a merge of values (`phi`), or a parameter.
+pub type VarId = usize;
+/// Identifies a host call, in program order.
+pub type CallId = usize;
+/// Identifies a buffer a host call wrote.
+pub type BufId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Sym {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+    Var(VarId, Ty),
+    Un(Ty, UnOp, S),
+    Bin(Ty, BinOp, S, S),
+    Select(S, S, S),
+    /// The stack pointer of decompiled frame `.0`, plus `.1`: an address in that frame.
+    Sp(u32, i32),
+    /// The status a host call returned.
+    Status(CallId),
+    /// `len` bytes a host call wrote into buffer `buf` at `off`, read as a little-endian
+    /// integer (as a Wasm load of them would).
+    Raw(BufId, u32, u32),
+    /// The same bytes read big-endian: the value as the wire carried it.
+    Value(BufId, u32, u32),
+    /// The low `.1` bytes of `.2`, reversed, zero-extended to `.0`.
+    Bswap(Ty, u32, S),
+    /// A mutable global that is not the stack pointer, read where its value is unknown.
+    Global(u32, Ty),
+}
+
+impl Sym {
+    pub fn ty(&self) -> Ty {
+        match self {
+            Sym::I32(_) | Sym::Sp(..) | Sym::Status(_) => Ty::I32,
+            Sym::I64(_) => Ty::I64,
+            Sym::F32(_) => Ty::F32,
+            Sym::F64(_) => Ty::F64,
+            Sym::Var(_, t) | Sym::Global(_, t) | Sym::Bswap(t, ..) => *t,
+            Sym::Un(t, op, ..) => un_result(*t, *op),
+            Sym::Bin(t, op, ..) => {
+                if op.is_compare() {
+                    Ty::I32
+                } else {
+                    *t
+                }
+            }
+            Sym::Select(_, a, _) => a.ty(),
+            Sym::Raw(_, _, len) | Sym::Value(_, _, len) => {
+                if *len <= 4 {
+                    Ty::I32
+                } else {
+                    Ty::I64
+                }
+            }
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Sym::I32(v) => Some(i64::from(*v)),
+            Sym::I64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn is_const(&self) -> bool {
+        matches!(self, Sym::I32(_) | Sym::I64(_) | Sym::F32(_) | Sym::F64(_))
+    }
+
+    /// Raw bits of a constant, as the little-endian bytes a store of it would write.
+    pub fn const_bytes(&self) -> Option<[u8; 8]> {
+        Some(match self {
+            Sym::I32(v) => (i64::from(*v as u32)).to_le_bytes(),
+            Sym::I64(v) => v.to_le_bytes(),
+            Sym::F32(v) => u64::from(*v).to_le_bytes(),
+            Sym::F64(v) => v.to_le_bytes(),
+            _ => return None,
+        })
+    }
+
+    /// Every sub-value, this one included, depth first.
+    pub fn walk(&self, f: &mut dyn FnMut(&Sym)) {
+        f(self);
+        match self {
+            Sym::Un(_, _, a) | Sym::Bswap(_, _, a) => a.walk(f),
+            Sym::Bin(_, _, a, b) => {
+                a.walk(f);
+                b.walk(f);
+            }
+            Sym::Select(c, a, b) => {
+                c.walk(f);
+                a.walk(f);
+                b.walk(f);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn any(&self, pred: &dyn Fn(&Sym) -> bool) -> bool {
+        let mut found = false;
+        self.walk(&mut |s| found |= pred(s));
+        found
+    }
+
+    /// The same value with every `from` replaced by `to`.
+    pub fn substitute(self: &S, from: &Sym, to: &S) -> S {
+        if **self == *from {
+            return to.clone();
+        }
+        match &**self {
+            Sym::Un(t, op, a) => un(*t, *op, a.substitute(from, to)),
+            Sym::Bin(t, op, a, b) => bin(*t, *op, a.substitute(from, to), b.substitute(from, to)),
+            Sym::Select(c, a, b) => select(
+                c.substitute(from, to),
+                a.substitute(from, to),
+                b.substitute(from, to),
+            ),
+            Sym::Bswap(t, n, a) => bswap(*t, *n, a.substitute(from, to)),
+            _ => self.clone(),
+        }
+    }
+}
+
+pub fn un_result(operand: Ty, op: UnOp) -> Ty {
+    match op {
+        UnOp::Eqz => Ty::I32,
+        UnOp::Wrap => Ty::I32,
+        UnOp::ExtendI32S | UnOp::ExtendI32U => Ty::I64,
+        UnOp::TruncF(_, t) | UnOp::ConvertI(_, t) => t,
+        UnOp::Demote => Ty::F32,
+        UnOp::Promote => Ty::F64,
+        UnOp::Reinterpret => match operand {
+            Ty::I32 => Ty::F32,
+            Ty::I64 => Ty::F64,
+            Ty::F32 => Ty::I32,
+            Ty::F64 => Ty::I64,
+        },
+        _ => operand,
+    }
+}
+
+pub fn i32c(v: i32) -> S {
+    Rc::new(Sym::I32(v))
+}
+
+pub fn i64c(v: i64) -> S {
+    Rc::new(Sym::I64(v))
+}
+
+pub fn int(ty: Ty, v: i64) -> S {
+    match ty {
+        Ty::I64 => i64c(v),
+        _ => i32c(v as i32),
+    }
+}
+
+pub fn bool_sym(b: bool) -> S {
+    i32c(i32::from(b))
+}
+
+/// `value != 0`, as an `i32` truth value.
+pub fn truthy(value: S) -> S {
+    if is_bool(&value) {
+        return value;
+    }
+    eqz(eqz(value))
+}
+
+/// Whether `value` is known to be 0 or 1.
+pub fn is_bool(value: &Sym) -> bool {
+    match value {
+        Sym::Bin(_, op, ..) if op.is_compare() => true,
+        Sym::Un(_, UnOp::Eqz, ..) => true,
+        Sym::I32(0 | 1) => true,
+        Sym::Select(_, a, b) => is_bool(a) && is_bool(b),
+        Sym::Bin(_, BinOp::And | BinOp::Or, a, b) => is_bool(a) && is_bool(b),
+        _ => false,
+    }
+}
+
+pub fn eqz(value: S) -> S {
+    let ty = value.ty();
+    un(ty, UnOp::Eqz, value)
+}
+
+fn negate(op: BinOp) -> Option<BinOp> {
+    use BinOp::*;
+    Some(match op {
+        Eq => Ne,
+        Ne => Eq,
+        LtS => GeS,
+        GeS => LtS,
+        LtU => GeU,
+        GeU => LtU,
+        GtS => LeS,
+        LeS => GtS,
+        GtU => LeU,
+        LeU => GtU,
+        _ => return None,
+    })
+}
+
+pub fn un(ty: Ty, op: UnOp, a: S) -> S {
+    if let Some(folded) = fold_un(ty, op, &a) {
+        return folded;
+    }
+
+    // Only the low bits of a sign extension's operand matter; masking to them may let
+    // the operand simplify (a byte swap whose upper bytes were junk, say).
+    if let UnOp::ExtendS(bits) = op {
+        let mask = int(ty, (1i64 << bits) - 1);
+        let masked = bin(ty, BinOp::And, a.clone(), mask.clone());
+        let simpler = !matches!(&*masked, Sym::Bin(_, BinOp::And, x, m) if *x == a && *m == mask);
+        if simpler && masked != a {
+            return Rc::new(Sym::Un(ty, op, masked));
+        }
+    }
+
+    match (op, &*a) {
+        // `!!cmp` is the comparison, and `!cmp` its negation (integers only: a float
+        // comparison with a NaN is false both ways).
+        (UnOp::Eqz, Sym::Un(_, UnOp::Eqz, inner)) if is_bool(inner) => return inner.clone(),
+        (UnOp::Eqz, Sym::Bin(t, cmp, x, y)) if t.is_int() => {
+            if let Some(neg) = negate(*cmp) {
+                return bin(*t, neg, x.clone(), y.clone());
+            }
+        }
+        (UnOp::Eqz, Sym::Select(c, x, y)) if x.is_const() && y.is_const() => {
+            return select(c.clone(), eqz(x.clone()), eqz(y.clone()));
+        }
+        (UnOp::Wrap, Sym::Un(Ty::I32, UnOp::ExtendI32S | UnOp::ExtendI32U, inner)) => {
+            return inner.clone();
+        }
+        (UnOp::Reinterpret, Sym::Un(_, UnOp::Reinterpret, inner)) => return inner.clone(),
+        _ => {}
+    }
+
+    let built = Rc::new(Sym::Un(ty, op, a));
+    recognise(built)
+}
+
+pub fn bin(ty: Ty, op: BinOp, a: S, b: S) -> S {
+    use BinOp::*;
+
+    if let Some(folded) = fold_bin(ty, op, &a, &b) {
+        return folded;
+    }
+
+    // Addresses: the stack pointer moves by constants.
+    if ty == Ty::I32 {
+        match (op, &*a, &*b) {
+            (Add, Sym::Sp(f, o), Sym::I32(c)) | (Add, Sym::I32(c), Sym::Sp(f, o)) => {
+                return Rc::new(Sym::Sp(*f, o.wrapping_add(*c)));
+            }
+            (Sub, Sym::Sp(f, o), Sym::I32(c)) => return Rc::new(Sym::Sp(*f, o.wrapping_sub(*c))),
+            (Sub, Sym::Sp(f, x), Sym::Sp(g, y)) if f == g => return i32c(x.wrapping_sub(*y)),
+            // Two addresses in one frame compare as their offsets: a frame never wraps.
+            (cmp, Sym::Sp(f, x), Sym::Sp(g, y)) if f == g && cmp.is_compare() => {
+                let (x, y) = (*x, *y);
+                return bool_sym(match cmp {
+                    Eq => x == y,
+                    Ne => x != y,
+                    LtS | LtU => x < y,
+                    GtS | GtU => x > y,
+                    LeS | LeU => x <= y,
+                    _ => x >= y,
+                });
+            }
+            _ => {}
+        }
+        // The stack pointer is 16-byte aligned (the wasm32 C ABI), so the low bits of a
+        // frame address are known, and with them every alignment check `memcpy` makes.
+        if op == And
+            && let Some(mask) = b.as_i64()
+            && mask & !(STACK_ALIGN - 1) == 0
+            && let Some(low) = low_bits(&a, 0)
+        {
+            return i32c((low & mask) as i32);
+        }
+    }
+
+    let zero = |s: &Sym| s.as_i64() == Some(0);
+    let ones = |s: &Sym| s.as_i64() == Some(-1);
+    if ty.is_int() {
+        match op {
+            Add | Or | Xor | Shl | ShrU | ShrS | Rotl | Rotr if zero(&b) => return a,
+            Add | Or | Xor if zero(&a) => return b,
+            Sub if zero(&b) => return a,
+            And if ones(&b) => return a,
+            And if ones(&a) => return b,
+            Mul if b.as_i64() == Some(1) => return a,
+            // Constants to the right, and folded through a chain of additions.
+            Add | Mul | And | Or | Xor | Eq | Ne if a.is_const() && !b.is_const() => {
+                return bin(ty, op, b, a);
+            }
+            _ => {}
+        }
+        if op == Add
+            && let (Sym::Bin(_, Add, x, c1), Some(c2)) = (&*a, b.as_i64())
+            && let Some(c1) = c1.as_i64()
+        {
+            return bin(ty, Add, x.clone(), int(ty, c1.wrapping_add(c2)));
+        }
+        if op == Sub
+            && let Some(c) = b.as_i64()
+        {
+            return bin(ty, Add, a, int(ty, c.wrapping_neg()));
+        }
+        // `(x << k) >> k`, arithmetic, sign-extends the low bits.
+        if op == ShrS
+            && let (Sym::Bin(_, Shl, x, k1), Some(k2)) = (&*a, b.as_i64())
+            && k1.as_i64() == Some(k2)
+        {
+            let bits = i64::from(ty.bytes() * 8) - k2;
+            if matches!(bits, 8 | 16 | 32) && !(ty == Ty::I32 && bits == 32) {
+                return un(ty, UnOp::ExtendS(bits as u8), x.clone());
+            }
+        }
+        // `bool == 0` and `bool != 0`, which is how a truth value is tested.
+        if is_bool(&a) {
+            match (op, b.as_i64()) {
+                (Ne, Some(0)) | (Eq, Some(1)) => return a,
+                (Eq, Some(0)) | (Ne, Some(1)) => return eqz(a),
+                _ => {}
+            }
+        }
+    }
+
+    let built = Rc::new(Sym::Bin(ty, op, a, b));
+    recognise(built)
+}
+
+const STACK_ALIGN: i64 = 16;
+
+/// `value mod 16`, when the stack pointer's alignment determines it.
+fn low_bits(value: &Sym, depth: u32) -> Option<i64> {
+    use BinOp::*;
+    if depth > 16 {
+        return None;
+    }
+    let m = STACK_ALIGN - 1;
+    match value {
+        Sym::Sp(_, o) => Some(i64::from(*o) & m),
+        Sym::I32(c) => Some(i64::from(*c) & m),
+        Sym::Bin(Ty::I32, op @ (Add | Sub | Mul | And | Or | Xor | Shl), x, y) => {
+            if *op == Shl {
+                let shift = y.as_i64()?;
+                return Some((low_bits(x, depth + 1)? << shift) & m);
+            }
+            if *op == And {
+                // A mask with its low bits clear zeroes them whatever `x` is.
+                if let Some(c) = y.as_i64()
+                    && c & m == 0
+                {
+                    return Some(0);
+                }
+            }
+            let (x, y) = (low_bits(x, depth + 1)?, low_bits(y, depth + 1)?);
+            Some(
+                match op {
+                    Add => x + y,
+                    Sub => x - y,
+                    Mul => x * y,
+                    And => x & y,
+                    Or => x | y,
+                    _ => x ^ y,
+                } & m,
+            )
+        }
+        _ => None,
+    }
+}
+
+pub fn select(c: S, a: S, b: S) -> S {
+    match c.as_i64() {
+        Some(0) => return b,
+        Some(_) => return a,
+        None => {}
+    }
+    if a == b {
+        return a;
+    }
+    // `select(1, 0, c)` and `select(0, 1, c)` are the truth value itself.
+    if is_bool(&c) {
+        match (a.as_i64(), b.as_i64()) {
+            (Some(1), Some(0)) if a.ty() == Ty::I32 => return c,
+            (Some(0), Some(1)) if a.ty() == Ty::I32 => return eqz(c),
+            _ => {}
+        }
+    }
+    Rc::new(Sym::Select(truthy(c), a, b))
+}
+
+pub fn bswap(ty: Ty, n: u32, a: S) -> S {
+    match &*a {
+        Sym::Bswap(_, m, inner) if *m == n && inner.ty().bytes() == n => return inner.clone(),
+        Sym::Raw(buf, off, len) if *len == n => {
+            let value = Rc::new(Sym::Value(*buf, *off, *len));
+            return widen(ty, value);
+        }
+        Sym::Value(buf, off, len) if *len == n => {
+            return widen(ty, Rc::new(Sym::Raw(*buf, *off, *len)));
+        }
+        _ => {}
+    }
+    if let Some(bytes) = a.const_bytes() {
+        let mut out = [0u8; 8];
+        for i in 0..n as usize {
+            out[i] = bytes[n as usize - 1 - i];
+        }
+        return int(ty, i64::from_le_bytes(out));
+    }
+    recognise(Rc::new(Sym::Bswap(ty, n, a)))
+}
+
+/// Zero-extend an integer to `ty`.
+pub fn widen(ty: Ty, value: S) -> S {
+    match (ty, value.ty()) {
+        (Ty::I64, Ty::I32) => un(Ty::I32, UnOp::ExtendI32U, value),
+        (Ty::I32, Ty::I64) => un(Ty::I64, UnOp::Wrap, value),
+        _ => value,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Constant folding, with Wasm's semantics.
+
+fn fold_un(ty: Ty, op: UnOp, a: &Sym) -> Option<S> {
+    use UnOp::*;
+    let result = match (ty, a) {
+        (Ty::I32, Sym::I32(v)) => {
+            let v = *v;
+            match op {
+                Eqz => i32c(i32::from(v == 0)),
+                Clz => i32c(v.leading_zeros() as i32),
+                Ctz => i32c(v.trailing_zeros() as i32),
+                Popcnt => i32c(v.count_ones() as i32),
+                ExtendS(8) => i32c(i32::from(v as i8)),
+                ExtendS(16) => i32c(i32::from(v as i16)),
+                ExtendI32S => i64c(i64::from(v)),
+                ExtendI32U => i64c(i64::from(v as u32)),
+                Reinterpret => Rc::new(Sym::F32(v as u32)),
+                ConvertI(signed, Ty::F32) => Rc::new(Sym::F32(
+                    if signed { v as f32 } else { v as u32 as f32 }.to_bits(),
+                )),
+                ConvertI(signed, Ty::F64) => Rc::new(Sym::F64(
+                    if signed {
+                        f64::from(v)
+                    } else {
+                        f64::from(v as u32)
+                    }
+                    .to_bits(),
+                )),
+                _ => return None,
+            }
+        }
+        (Ty::I64, Sym::I64(v)) => {
+            let v = *v;
+            match op {
+                Eqz => i32c(i32::from(v == 0)),
+                Clz => i64c(i64::from(v.leading_zeros())),
+                Ctz => i64c(i64::from(v.trailing_zeros())),
+                Popcnt => i64c(i64::from(v.count_ones())),
+                ExtendS(8) => i64c(i64::from(v as i8)),
+                ExtendS(16) => i64c(i64::from(v as i16)),
+                ExtendS(32) => i64c(i64::from(v as i32)),
+                Wrap => i32c(v as i32),
+                Reinterpret => Rc::new(Sym::F64(v as u64)),
+                ConvertI(signed, Ty::F32) => Rc::new(Sym::F32(
+                    if signed { v as f32 } else { v as u64 as f32 }.to_bits(),
+                )),
+                ConvertI(signed, Ty::F64) => Rc::new(Sym::F64(
+                    if signed { v as f64 } else { v as u64 as f64 }.to_bits(),
+                )),
+                _ => return None,
+            }
+        }
+        (Ty::F32, Sym::F32(bits)) => match op {
+            Reinterpret => i32c(*bits as i32),
+            Neg => Rc::new(Sym::F32(bits ^ 0x8000_0000)),
+            Abs => Rc::new(Sym::F32(bits & 0x7fff_ffff)),
+            Promote => Rc::new(Sym::F64(f64::from(f32::from_bits(*bits)).to_bits())),
+            _ => return None,
+        },
+        (Ty::F64, Sym::F64(bits)) => match op {
+            Reinterpret => i64c(*bits as i64),
+            Neg => Rc::new(Sym::F64(bits ^ (1 << 63))),
+            Abs => Rc::new(Sym::F64(bits & !(1 << 63))),
+            Demote => Rc::new(Sym::F32((f64::from_bits(*bits) as f32).to_bits())),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn fold_bin(ty: Ty, op: BinOp, a: &Sym, b: &Sym) -> Option<S> {
+    use BinOp::*;
+    match ty {
+        Ty::I32 => {
+            let (Sym::I32(x), Sym::I32(y)) = (a, b) else {
+                return None;
+            };
+            let (x, y) = (*x, *y);
+            let (ux, uy) = (x as u32, y as u32);
+            let b = |c: bool| Some(i32c(i32::from(c)));
+            let v = match op {
+                Add => x.wrapping_add(y),
+                Sub => x.wrapping_sub(y),
+                Mul => x.wrapping_mul(y),
+                DivS if y != 0 && !(x == i32::MIN && y == -1) => x / y,
+                DivU if y != 0 => (ux / uy) as i32,
+                RemS if y != 0 => x.wrapping_rem(y),
+                RemU if y != 0 => (ux % uy) as i32,
+                And => x & y,
+                Or => x | y,
+                Xor => x ^ y,
+                Shl => x.wrapping_shl(uy),
+                ShrS => x.wrapping_shr(uy),
+                ShrU => ux.wrapping_shr(uy) as i32,
+                Rotl => ux.rotate_left(uy % 32) as i32,
+                Rotr => ux.rotate_right(uy % 32) as i32,
+                Eq => return b(x == y),
+                Ne => return b(x != y),
+                LtS => return b(x < y),
+                LtU => return b(ux < uy),
+                GtS => return b(x > y),
+                GtU => return b(ux > uy),
+                LeS => return b(x <= y),
+                LeU => return b(ux <= uy),
+                GeS => return b(x >= y),
+                GeU => return b(ux >= uy),
+                _ => return None,
+            };
+            Some(i32c(v))
+        }
+        Ty::I64 => {
+            let (Sym::I64(x), Sym::I64(y)) = (a, b) else {
+                return None;
+            };
+            let (x, y) = (*x, *y);
+            let (ux, uy) = (x as u64, y as u64);
+            let b = |c: bool| Some(i32c(i32::from(c)));
+            let v = match op {
+                Add => x.wrapping_add(y),
+                Sub => x.wrapping_sub(y),
+                Mul => x.wrapping_mul(y),
+                DivS if y != 0 && !(x == i64::MIN && y == -1) => x / y,
+                DivU if y != 0 => (ux / uy) as i64,
+                RemS if y != 0 => x.wrapping_rem(y),
+                RemU if y != 0 => (ux % uy) as i64,
+                And => x & y,
+                Or => x | y,
+                Xor => x ^ y,
+                Shl => x.wrapping_shl(uy as u32),
+                ShrS => x.wrapping_shr(uy as u32),
+                ShrU => ux.wrapping_shr(uy as u32) as i64,
+                Rotl => ux.rotate_left((uy % 64) as u32) as i64,
+                Rotr => ux.rotate_right((uy % 64) as u32) as i64,
+                Eq => return b(x == y),
+                Ne => return b(x != y),
+                LtS => return b(x < y),
+                LtU => return b(ux < uy),
+                GtS => return b(x > y),
+                GtU => return b(ux > uy),
+                LeS => return b(x <= y),
+                LeU => return b(ux <= uy),
+                GeS => return b(x >= y),
+                GeU => return b(ux >= uy),
+                _ => return None,
+            };
+            Some(i64c(v))
+        }
+        // Float arithmetic is left alone: folding it would need Wasm's NaN rules.
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Byte views: which source byte lands in each byte of a value.
+
+/// One byte of a value: the XOR of zero or more source bytes. Empty is a zero byte. A
+/// constant byte is a source of its own, marked by [`CONST_BYTE`].
+type ByteSrc = Vec<(S, u32)>;
+
+const CONST_BYTE: u32 = u32::MAX;
+const VIEW_DEPTH: u32 = 24;
+
+fn const_byte(c: u8) -> ByteSrc {
+    if c == 0 {
+        vec![]
+    } else {
+        vec![(i32c(i32::from(c)), CONST_BYTE)]
+    }
+}
+
+fn as_const(byte: &ByteSrc) -> Option<u8> {
+    match byte.as_slice() {
+        [] => Some(0),
+        [(c, CONST_BYTE)] => c.as_i64().map(|v| v as u8),
+        _ => None,
+    }
+}
+
+fn xor_bytes(a: &ByteSrc, b: &ByteSrc) -> Option<ByteSrc> {
+    if let (Some(x), Some(y)) = (as_const(a), as_const(b)) {
+        return Some(const_byte(x ^ y));
+    }
+    if as_const(a).is_some_and(|c| c != 0) || as_const(b).is_some_and(|c| c != 0) {
+        return None;
+    }
+    let mut out = a.clone();
+    for item in b {
+        if let Some(i) = out.iter().position(|x| x == item) {
+            out.remove(i);
+        } else {
+            out.push(item.clone());
+        }
+    }
+    Some(out)
+}
+
+/// The bytes of `s`, least significant first, or `None` when some byte is not a plain
+/// (XOR of) source byte(s) or a constant.
+fn view(s: &S, depth: u32) -> Option<Vec<ByteSrc>> {
+    use BinOp::*;
+    let width = s.ty().bytes() as usize;
+    if !s.ty().is_int() {
+        return None;
+    }
+    let leaf = || Some((0..width as u32).map(|i| vec![(s.clone(), i)]).collect());
+    if let Some(bytes) = s.const_bytes() {
+        return Some(bytes[..width].iter().map(|b| const_byte(*b)).collect());
+    }
+    if depth == 0 {
+        return leaf();
+    }
+
+    match &**s {
+        Sym::Bin(_, op @ (And | Or | Xor | Shl | ShrU | Rotl | Rotr), a, b) => match op {
+            And => {
+                let (x, mask) = if b.is_const() { (a, b) } else { (b, a) };
+                let mask = mask.const_bytes()?;
+                let x = view(x, depth - 1)?;
+                x.into_iter()
+                    .zip(mask)
+                    .map(|(byte, m)| match (m, as_const(&byte)) {
+                        (0xff, _) => Some(byte),
+                        (0x00, _) => Some(vec![]),
+                        (m, Some(c)) => Some(const_byte(c & m)),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            Or | Xor => {
+                let x = view(a, depth - 1)?;
+                let y = view(b, depth - 1)?;
+                x.iter()
+                    .zip(&y)
+                    .map(|(p, q)| {
+                        if *op == Xor {
+                            xor_bytes(p, q)
+                        } else if let (Some(c), Some(d)) = (as_const(p), as_const(q)) {
+                            Some(const_byte(c | d))
+                        } else if p.is_empty() {
+                            Some(q.clone())
+                        } else if q.is_empty() || p == q {
+                            Some(p.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+            _ => {
+                let shift = b.as_i64()?;
+                let bits = (width * 8) as i64;
+                let shift = shift.rem_euclid(bits);
+                if shift % 8 != 0 {
+                    return None;
+                }
+                let k = (shift / 8) as usize;
+                let x = view(a, depth - 1)?;
+                let mut out = vec![vec![]; width];
+                for (i, byte) in x.into_iter().enumerate() {
+                    let to = match op {
+                        Shl => (i + k < width).then_some(i + k),
+                        ShrU => i.checked_sub(k),
+                        Rotl => Some((i + k) % width),
+                        Rotr => Some((i + width - k) % width),
+                        _ => unreachable!(),
+                    };
+                    if let Some(to) = to {
+                        out[to] = byte;
+                    }
+                }
+                Some(out)
+            }
+        },
+        Sym::Un(Ty::I64, UnOp::Wrap, a) => {
+            let x = view(a, depth - 1)?;
+            Some(x.into_iter().take(4).collect())
+        }
+        Sym::Un(Ty::I32, UnOp::ExtendI32U, a) => {
+            let mut x = view(a, depth - 1)?;
+            x.resize(8, vec![]);
+            Some(x)
+        }
+        // A host read is zero-extended: its bytes past `len` are zero.
+        Sym::Raw(_, _, len) | Sym::Value(_, _, len) => Some(
+            (0..width as u32)
+                .map(|i| {
+                    if i < *len {
+                        vec![(s.clone(), i)]
+                    } else {
+                        vec![]
+                    }
+                })
+                .collect(),
+        ),
+        Sym::Bswap(_, n, a) => {
+            let x = view(a, depth - 1)?;
+            let n = *n as usize;
+            let mut out = vec![vec![]; width];
+            for (i, byte) in out.iter_mut().take(n).enumerate() {
+                *byte = x.get(n - 1 - i)?.clone();
+            }
+            Some(out)
+        }
+        _ => leaf(),
+    }
+}
+
+/// One byte of a value, where it is a constant or one byte of a single other value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ByteOf {
+    Const(u8),
+    Of(S, u32),
+}
+
+/// Each byte of `value`, least significant first, as far as it can be told apart.
+pub fn bytes_of(value: &S) -> Option<Vec<Option<ByteOf>>> {
+    let bytes = view(value, VIEW_DEPTH)?;
+    Some(
+        bytes
+            .into_iter()
+            .map(|b| match as_const(&b) {
+                Some(c) => Some(ByteOf::Const(c)),
+                None => match b.as_slice() {
+                    [(s, i)] if *i != CONST_BYTE => Some(ByteOf::Of(s.clone(), *i)),
+                    _ => None,
+                },
+            })
+            .collect(),
+    )
+}
+
+/// Replace a bit-twiddling expression with what it computes, when that is a plain
+/// rearrangement of one value's bytes.
+fn recognise(built: S) -> S {
+    use BinOp::*;
+    let worth_it = matches!(
+        &*built,
+        Sym::Bin(_, And | Or | Xor | Shl | ShrU | Rotl | Rotr, ..) | Sym::Bswap(..)
+    );
+    if !worth_it {
+        return built;
+    }
+    let Some(bytes) = view(&built, VIEW_DEPTH) else {
+        return built;
+    };
+
+    // Every byte is zero or a single source byte, all from the same source.
+    let mut source: Option<&S> = None;
+    let mut map: Vec<Option<u32>> = Vec::with_capacity(bytes.len());
+    for byte in &bytes {
+        match byte.as_slice() {
+            [] => map.push(None),
+            [(_, CONST_BYTE)] => return built,
+            [(s, i)] => {
+                if source.is_some_and(|known| known != s) {
+                    return built;
+                }
+                source = Some(s);
+                map.push(Some(*i));
+            }
+            _ => return built,
+        }
+    }
+    let Some(source) = source else {
+        return int(built.ty(), 0);
+    };
+    if **source == *built {
+        return built;
+    }
+
+    let ty = built.ty();
+    let width = ty.bytes();
+    // The low `n` result bytes are set, the rest zero.
+    let n = map.iter().rposition(Option::is_some).map_or(0, |p| p + 1) as u32;
+    if map[..n as usize].iter().any(Option::is_none) {
+        return built;
+    }
+
+    let identity = (0..n).all(|i| map[i as usize] == Some(i));
+    let reversed = (0..n).all(|i| map[i as usize] == Some(n - 1 - i));
+
+    if identity {
+        if n == width && source.ty() == ty {
+            return source.clone();
+        }
+        if n == source.ty().bytes() {
+            return widen(ty, source.clone());
+        }
+        // The low `n` bytes: a mask, spelled plainly.
+        let mask = sym_mask(ty, n);
+        let src = widen(ty, source.clone());
+        if let Sym::Bin(_, And, x, m) = &*built
+            && *x == src
+            && *m == mask
+        {
+            return built;
+        }
+        return Rc::new(Sym::Bin(ty, And, src, mask));
+    }
+    if reversed && n > 1 {
+        if let Sym::Bswap(_, m, x) = &*built
+            && *m == n
+            && x == source
+        {
+            return built;
+        }
+        return bswap(ty, n, source.clone());
+    }
+    built
+}
+
+fn sym_mask(ty: Ty, n: u32) -> S {
+    int(ty, if n >= 8 { -1 } else { (1i64 << (n * 8)) - 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn var() -> S {
+        Rc::new(Sym::Var(0, Ty::I32))
+    }
+
+    #[test]
+    fn recognises_the_rotate_xor_bswap32() {
+        // What LLVM emits for `u32::swap_bytes` without the `bswap` instruction.
+        let x = var();
+        let rot16 = bin(Ty::I32, BinOp::Rotr, x.clone(), i32c(16));
+        let xored = bin(Ty::I32, BinOp::Xor, x.clone(), rot16);
+        let masked = bin(Ty::I32, BinOp::And, xored, i32c(-16711936));
+        let shifted = bin(Ty::I32, BinOp::ShrU, masked, i32c(8));
+        let rot8 = bin(Ty::I32, BinOp::Rotr, x.clone(), i32c(8));
+        let swapped = bin(Ty::I32, BinOp::Xor, shifted, rot8);
+        assert_eq!(swapped, bswap(Ty::I32, 4, x.clone()));
+        assert_eq!(*swapped, Sym::Bswap(Ty::I32, 4, x));
+    }
+
+    #[test]
+    fn recognises_the_shift_or_bswap16() {
+        // `i32.load16_u` of two host bytes, swapped: the big-endian `u16` they hold.
+        let x = Rc::new(Sym::Raw(0, 0, 2));
+        let hi = bin(Ty::I32, BinOp::Shl, x.clone(), i32c(8));
+        let lo = bin(Ty::I32, BinOp::ShrU, x.clone(), i32c(8));
+        let both = bin(Ty::I32, BinOp::Or, hi, lo);
+        let masked = bin(Ty::I32, BinOp::And, both, i32c(0xffff));
+        assert_eq!(*masked, Sym::Value(0, 0, 2));
+    }
+
+    #[test]
+    fn a_frame_address_has_known_low_bits() {
+        let sp = Rc::new(Sym::Sp(0, -100));
+        let neg = bin(Ty::I32, BinOp::Sub, i32c(0), sp);
+        assert_eq!(bin(Ty::I32, BinOp::And, neg, i32c(3)), i32c(0));
+    }
+
+    #[test]
+    fn keeps_the_known_bytes_of_a_mixed_value() {
+        let x = var();
+        let high = bin(Ty::I32, BinOp::And, x.clone(), i32c(0xff00_0000u32 as i32));
+        let mixed = bin(Ty::I32, BinOp::Or, high, i32c(0x0074_7372));
+        let bytes = bytes_of(&mixed).unwrap();
+        assert_eq!(bytes[0], Some(ByteOf::Const(0x72)));
+        assert_eq!(bytes[2], Some(ByteOf::Const(0x74)));
+        assert_eq!(bytes[3], Some(ByteOf::Of(x, 3)));
+    }
+
+    #[test]
+    fn a_double_swap_is_the_value() {
+        let x = var();
+        assert_eq!(bswap(Ty::I32, 4, bswap(Ty::I32, 4, x.clone())), x);
+    }
+
+    #[test]
+    fn negates_a_comparison() {
+        let x = var();
+        let lt = bin(Ty::I32, BinOp::LtU, x.clone(), i32c(3));
+        assert_eq!(*eqz(lt), Sym::Bin(Ty::I32, BinOp::GeU, x, i32c(3)));
+    }
+
+    #[test]
+    fn folds_the_stack_pointer() {
+        let sp = Rc::new(Sym::Sp(0, 0));
+        let frame = bin(Ty::I32, BinOp::Sub, sp, i32c(16));
+        let slot = bin(Ty::I32, BinOp::Add, frame, i32c(12));
+        assert_eq!(*slot, Sym::Sp(0, -4));
+    }
+}

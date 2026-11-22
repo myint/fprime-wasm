@@ -6,7 +6,7 @@ inside a Wasm interpreter.
 
 | Crate | |
 |---|---|
-| [`fprime-wasm`](fprime_wasm) | The `fprime-wasm` command: scaffold a sequence project, add sequences, build and test them, size a module against the on-board interpreter |
+| [`fprime-wasm`](fprime_wasm) | The `fprime-wasm` command: scaffold a sequence project, add sequences, build and test them, size a module against the on-board interpreter, decompile a module back to Rust |
 | [`fprime_test`](fprime_test) | The `#[fprime_test]` DSL: run a sequence on `spacewasm` and check what it does |
 | [`fprime_core`](fprime_core) | `no_std` runtime a sequence links against, and the guest side of the `fprime_v1` host ABI |
 | [`fprime_build`](fprime_build) | `build.rs` code generator, turning an F Prime JSON dictionary into a typed Rust API |
@@ -63,6 +63,7 @@ Besides the six published crates, `crates/` holds what exercises them:
 | [`crates/example`](crates/example) | A small project against the `Ref` F Prime deployment |
 | [`crates/bench`](crates/bench) | One sequence per command/telemetry/parameter shape |
 | [`crates/wasm_size`](crates/wasm_size) | Measures and compares the size of the sequences `bench` and `example` build |
+| [`crates/roundtrip`](crates/roundtrip) | Every sequence above, decompiled by `fprime-wasm decompile`, and a test that each still does what its original does |
 
 `example` and `bench` build for `wasm32v1-none` behind a `wasm` feature, so a
 host build of the workspace skips their sequence bins:
