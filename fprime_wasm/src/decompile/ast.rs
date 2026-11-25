@@ -201,7 +201,8 @@ pub enum HostKind {
     },
     /// An import called as-is, through a declaration of its own.
     Raw {
-        name: String,
+        /// The import's function index.
+        import: u32,
         args: Vec<S>,
         returns: bool,
     },

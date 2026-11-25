@@ -85,6 +85,12 @@ jobs:
       - name: Test what the sequences do
         run: cargo test -p example -p interp -p roundtrip
 
+      # A short fuzz of the decompiler over mutations of the modules built above and
+      # `wasm-smith` modules (150 seeds per strategy, well under a minute). Longer runs,
+      # and the differential fuzzer, are `cargo run --profile fuzz -p decompile_fuzz`.
+      - name: Fuzz the decompiler
+        run: cargo test -p decompile_fuzz
+
       - name: Verify the sequences load on the on-board interpreter
         run: |
           cargo run -p fprime-wasm -- verify \

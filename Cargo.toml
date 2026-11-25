@@ -27,3 +27,10 @@ strip = true
 [profile.release.package.fprime-wasm]
 opt-level = 2
 strip = false
+
+# `crates/decompile_fuzz` catches the decompiler's panics, which the release profile's
+# `panic = "abort"` would make impossible. Optimised, so a run covers ground.
+[profile.fuzz]
+inherits = "dev"
+opt-level = 2
+debug = false

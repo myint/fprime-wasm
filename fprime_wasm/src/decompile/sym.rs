@@ -287,12 +287,23 @@ pub fn bin(ty: Ty, op: BinOp, a: S, b: S) -> S {
         }
         // The stack pointer is 16-byte aligned (the wasm32 C ABI), so the low bits of a
         // frame address are known, and with them every alignment check `memcpy` makes.
-        if op == And
-            && let Some(mask) = b.as_i64()
-            && mask & !(STACK_ALIGN - 1) == 0
-            && let Some(low) = low_bits(&a, 0)
-        {
-            return i32c((low & mask) as i32);
+        if let (Some(c), Some(low)) = (b.as_i64(), low_bits(&a, 0)) {
+            let m = STACK_ALIGN - 1;
+            // `x & small`: just low bits, all known.
+            if op == And && c & !m == 0 {
+                return i32c((low & c) as i32);
+            }
+            // `x | small`, `x ^ small` and `x & !small` change only the low bits, so they
+            // are `x` moved by a known amount: alignment fix-ups on a frame address.
+            let moved = match op {
+                Or if c & !m == 0 => Some((low | c) - low),
+                Xor if c & !m == 0 => Some((low ^ c) - low),
+                And if (c | m) == -1 => Some((low & c & m) - low),
+                _ => None,
+            };
+            if let Some(delta) = moved {
+                return bin(ty, Add, a, i32c(delta as i32));
+            }
         }
     }
 
@@ -654,6 +665,23 @@ fn view(s: &S, depth: u32) -> Option<Vec<ByteSrc>> {
     }
 
     match &**s {
+        // Adding values whose bytes never overlap carries nothing: it is an `or`.
+        // Otherwise the sum is a value of its own.
+        Sym::Bin(_, Add, a, b) => {
+            let disjoint = || -> Option<Vec<ByteSrc>> {
+                let x = view(a, depth - 1)?;
+                let y = view(b, depth - 1)?;
+                x.iter()
+                    .zip(&y)
+                    .map(|(p, q)| match (as_const(p), as_const(q)) {
+                        (Some(0), _) => Some(q.clone()),
+                        (_, Some(0)) => Some(p.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            disjoint().or_else(leaf)
+        }
         Sym::Bin(_, op @ (And | Or | Xor | Shl | ShrU | Rotl | Rotr), a, b) => match op {
             And => {
                 let (x, mask) = if b.is_const() { (a, b) } else { (b, a) };
@@ -786,6 +814,12 @@ fn recognise(built: S) -> S {
     let Some(bytes) = view(&built, VIEW_DEPTH) else {
         return built;
     };
+    // Every byte known: a constant, whatever unknown values went into it.
+    if let Some(known) = bytes.iter().map(as_const).collect::<Option<Vec<u8>>>() {
+        let mut le = [0u8; 8];
+        le[..known.len()].copy_from_slice(&known);
+        return int(built.ty(), i64::from_le_bytes(le));
+    }
 
     // Every byte is zero or a single source byte, all from the same source.
     let mut source: Option<&S> = None;
@@ -887,6 +921,25 @@ mod tests {
         let both = bin(Ty::I32, BinOp::Or, hi, lo);
         let masked = bin(Ty::I32, BinOp::And, both, i32c(0xffff));
         assert_eq!(*masked, Sym::Value(0, 0, 2));
+    }
+
+    #[test]
+    fn bytes_masked_off_an_unknown_are_constant() {
+        // `(x << 8) + 113 & 255` is 113 whatever `x` is: how LLVM finished a string's last
+        // byte in a sequence `decompile_diff` generated.
+        let x = var();
+        let shifted = bin(Ty::I32, BinOp::Shl, x, i32c(8));
+        let sum = bin(Ty::I32, BinOp::Add, shifted, i32c(113));
+        assert_eq!(bin(Ty::I32, BinOp::And, sum, i32c(255)), i32c(113));
+    }
+
+    #[test]
+    fn aligning_a_frame_address_moves_it() {
+        // 6 has bit 1 set already; `& -4` clears the low two bits of -10.
+        let sp = Rc::new(Sym::Sp(0, 6));
+        assert_eq!(*bin(Ty::I32, BinOp::Or, sp, i32c(2)), Sym::Sp(0, 6));
+        let sp = Rc::new(Sym::Sp(0, -10));
+        assert_eq!(*bin(Ty::I32, BinOp::And, sp, i32c(-4)), Sym::Sp(0, -12));
     }
 
     #[test]

@@ -27,8 +27,14 @@ const MAX_INLINE_SIZE: usize = 1500;
 const MAX_SPLITS: usize = 4;
 /// Iterations a loop with a known trip count is unrolled for, at most.
 const MAX_UNROLL: usize = 512;
-/// Host calls an unrolled loop may emit before it is kept a loop instead.
-const MAX_UNROLL_CALLS: usize = 16;
+/// Iterations unrolled in one function, all loops together: nested loops each retried by
+/// the loop fixpoint would otherwise cost exponentially in their depth.
+const UNROLL_FUEL: usize = 8192;
+/// Host calls an unrolled loop may emit before it is kept a loop instead. None: unrolling
+/// a loop around host calls makes the recompiled sequence bigger and, since each copy of
+/// a call gets stack slots of its own, can overrun the 512-byte guest stack a sequence
+/// links with. What unrolling is for is the library's copy loops, which call nothing.
+const MAX_UNROLL_CALLS: usize = 0;
 
 /// How a function that never returns ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +140,25 @@ pub struct State {
     live: bool,
 }
 
+/// What a merge variable was assigned on each path into its merge.
+#[derive(Debug, Clone)]
+struct Phi {
+    merge: usize,
+    /// Per path: the value, the edge that carries it, and, for a constant (a pointer or a
+    /// length, maybe), what memory held on that path.
+    paths: Vec<(S, EdgeId, Option<Rc<Memory>>)>,
+}
+
+/// A merge of several paths, remembered so a call just after it can be moved back onto
+/// them.
+#[derive(Debug, Clone)]
+struct Merge {
+    id: usize,
+    /// Host calls made before it.
+    calls: usize,
+    paths: Vec<(EdgeId, Rc<Memory>)>,
+}
+
 /// Everything a loop pass may change, so a pass can be undone.
 #[derive(Debug, Clone, Default)]
 pub struct Ctx<'m> {
@@ -146,6 +171,81 @@ pub struct Ctx<'m> {
     pub warnings: BTreeSet<String>,
     /// Functions called and not inlined, to decompile alongside.
     pub called: BTreeSet<u32>,
+    /// What each merge variable was assigned, on every path into its merge (which merge,
+    /// and for a constant — a pointer or a length, maybe — what memory held on that path).
+    phi_values: HashMap<VarId, Phi>,
+    /// Status variables merged from commands sent one per path.
+    merged_status: HashMap<VarId, Vec<CallId>>,
+    /// The most recent merge of more than one path: what memory held on each.
+    last_merge: Option<Merge>,
+    /// The memories of the merge being made, for its variables to share.
+    merge_memories: Vec<Rc<Memory>>,
+    next_merge: usize,
+}
+
+/// Where [`Ctx`] stood, to undo a loop pass back to. Cheap where a clone of the context is
+/// not: the tables only grow, so their lengths say what to drop, and only a few things
+/// change in place.
+struct Mark<'m> {
+    vars: usize,
+    calls: usize,
+    bufs: usize,
+    edges: Vec<usize>,
+    /// The open labels: what reached each, and whether an unrolling one was undecided.
+    labels: Vec<(usize, bool)>,
+    checked: Vec<bool>,
+    warnings: BTreeSet<String>,
+    called: BTreeSet<u32>,
+    last_merge: Option<Merge>,
+    merge_memories: Vec<Rc<Memory>>,
+    phantom: std::marker::PhantomData<&'m ()>,
+}
+
+impl<'m> Ctx<'m> {
+    fn mark(&self) -> Mark<'m> {
+        Mark {
+            vars: self.vars.len(),
+            calls: self.calls.len(),
+            bufs: self.bufs.len(),
+            edges: self.edges.iter().map(Vec::len).collect(),
+            labels: self
+                .labels
+                .iter()
+                .map(|l| (l.incoming.len(), l.undecided))
+                .collect(),
+            checked: self.calls.iter().map(|c| c.checked).collect(),
+            warnings: self.warnings.clone(),
+            called: self.called.clone(),
+            last_merge: self.last_merge.clone(),
+            merge_memories: self.merge_memories.clone(),
+            phantom: std::marker::PhantomData,
+        }
+    }
+
+    fn rollback(&mut self, mark: &Mark<'m>) {
+        self.vars.truncate(mark.vars);
+        self.calls.truncate(mark.calls);
+        for (call, checked) in self.calls.iter_mut().zip(&mark.checked) {
+            call.checked = *checked;
+        }
+        self.bufs.truncate(mark.bufs);
+        self.edges.truncate(mark.edges.len());
+        for (edge, len) in self.edges.iter_mut().zip(&mark.edges) {
+            edge.truncate(*len);
+        }
+        self.labels.truncate(mark.labels.len());
+        for (label, (incoming, undecided)) in self.labels.iter_mut().zip(&mark.labels) {
+            label.incoming.truncate(*incoming);
+            label.undecided = *undecided;
+        }
+        // Variables made since are gone, and their ids will be handed out again.
+        self.phi_values.retain(|v, _| *v < mark.vars);
+        self.merged_status.retain(|v, _| *v < mark.vars);
+        self.warnings = mark.warnings.clone();
+        self.called = mark.called.clone();
+        self.last_merge = mark.last_merge.clone();
+        self.merge_memories = mark.merge_memories.clone();
+    }
 }
 
 pub struct Exec<'m> {
@@ -157,6 +257,9 @@ pub struct Exec<'m> {
     /// the panic handler behind it.
     rust_panics: HashSet<u32>,
     inline_stack: Vec<u32>,
+    /// What is left of [`UNROLL_FUEL`]. Not part of [`Ctx`]: undoing a loop pass must
+    /// not refund it.
+    unroll_fuel: usize,
     sp: Option<u32>,
     frame: u32,
     commands: HashMap<u64, usize>,
@@ -181,6 +284,7 @@ impl<'m> Exec<'m> {
             panics: panic_kinds(module),
             rust_panics: rust_panics(module),
             inline_stack: Vec::new(),
+            unroll_fuel: UNROLL_FUEL,
             sp: module.stack_pointer(),
             frame: 0,
             commands: HashMap::new(),
@@ -224,6 +328,7 @@ impl<'m> Exec<'m> {
 
         let frame = self.frame;
         self.frame += 1;
+        self.unroll_fuel = UNROLL_FUEL;
 
         let mut params = Vec::new();
         let mut locals = Vec::new();
@@ -279,7 +384,10 @@ impl<'m> Exec<'m> {
         };
         let mut body = Vec::new();
         self.inline_stack.push(index);
+        // The body is a label too: `br` to it is a return.
+        self.push_label(LabelKind::Func, function.ty.results.len(), cont.clone());
         self.seq(&function.body, &cont, &mut st, &mut body);
+        self.ctx.labels.pop();
         self.inline_stack.pop();
         if st.live {
             let n = function.ty.results.len();
@@ -479,7 +587,11 @@ impl<'m> Exec<'m> {
                         out.push(Stmt::Store(place(addr), *ty, *bytes, value));
                     }
                     None => {
-                        st.mem.wipe();
+                        // Somewhere unknown: in one frame if that is all it can be.
+                        match self.frame_of(&pointer, 0) {
+                            Some(f) => st.mem.forget_frame(f),
+                            None => st.mem.wipe(),
+                        }
                         out.push(Stmt::Store(
                             Place::Dyn(pointer, *offset),
                             *ty,
@@ -581,6 +693,12 @@ impl<'m> Exec<'m> {
         self.fate_at(cont, st, 0, 0)
     }
 
+    /// The fate of branching to the label at `depth`: what follows its end, which is
+    /// `depth + 1` labels out from here.
+    fn label_fate(&self, cont: &Cont<'m>, depth: u32, st: &State) -> Fate {
+        self.fate_at(cont, st, depth as isize + 1, 0)
+    }
+
     /// [`Self::fate`], for a continuation whose first slice is `base` labels out from the
     /// innermost open one (`-1`: inside a label not pushed yet). Follows unconditional
     /// branches, since `wasm-opt` routes the library's panics through them.
@@ -641,10 +759,20 @@ impl<'m> Exec<'m> {
     /// Whether a panic with `code`, taken when `cond` holds, is one the library raises
     /// itself on the way through a DSL call, rather than one the sequence wrote.
     fn implicit(&mut self, code: i32, cond: &Sym) -> bool {
+        // A status merged from commands sent one per path is any of their statuses.
+        let mut merged = Vec::new();
+        cond.walk(&mut |s| {
+            if let Sym::Var(v, _) = s
+                && let Some(calls) = self.ctx.merged_status.get(v)
+            {
+                merged.extend(calls.iter().copied());
+            }
+        });
         let calls = &self.ctx.calls;
         let bufs = &self.ctx.bufs;
         let status_of = |pred: &dyn Fn(&HostKind) -> bool| {
             cond.any(&|s| matches!(s, Sym::Status(c) if pred(&calls[*c].kind)))
+                || merged.iter().any(|c| pred(&calls[*c].kind))
         };
         let host_data = cond.any(&|s| matches!(s, Sym::Raw(..) | Sym::Value(..) | Sym::Status(_)));
 
@@ -665,7 +793,7 @@ impl<'m> Exec<'m> {
             self.learn_serial_type(code, cond);
         }
         if implied && code == 2 {
-            let mut checked = Vec::new();
+            let mut checked = merged;
             cond.walk(&mut |s| {
                 if let Sym::Status(c) = s {
                     checked.push(*c);
@@ -731,6 +859,13 @@ impl<'m> Exec<'m> {
         let label = self.label(depth);
         let (id, kind, arity, unrolling) = (label.id, label.kind, label.arity, label.unrolling);
 
+        // The decompiled function's own label, at the bottom: a return.
+        if depth as usize + 1 == self.ctx.labels.len() {
+            let results = st.stack[st.stack.len().saturating_sub(arity)..].to_vec();
+            out.push(Stmt::Return(results));
+            return;
+        }
+
         if kind == LabelKind::Loop {
             let e = self.edge();
             self.label_mut(depth).incoming.push((st.clone(), e));
@@ -742,7 +877,7 @@ impl<'m> Exec<'m> {
         }
 
         let cont = label.cont.clone();
-        match self.fate(&cont, st) {
+        match self.label_fate(&cont, depth, st) {
             Fate::Panic(code) => {
                 out.push(Stmt::Panic(code));
                 return;
@@ -758,7 +893,9 @@ impl<'m> Exec<'m> {
             Fate::Return
                 if cont.is_end()
                     && arity == self.current_results()
-                    && !self.ctx.labels.iter().any(|l| l.kind == LabelKind::Func) =>
+                    && !self.ctx.labels[1..]
+                        .iter()
+                        .any(|l| l.kind == LabelKind::Func) =>
             {
                 let results = st.stack[st.stack.len().saturating_sub(arity)..].to_vec();
                 out.push(Stmt::Return(results));
@@ -796,7 +933,7 @@ impl<'m> Exec<'m> {
         }
         if target.kind != LabelKind::Loop {
             let cont = target.cont.clone();
-            if let Fate::Panic(code) = self.fate(&cont, st)
+            if let Fate::Panic(code) = self.label_fate(&cont, depth, st)
                 && self.implicit(code, &c)
             {
                 return;
@@ -851,7 +988,7 @@ impl<'m> Exec<'m> {
             let label = self.label(depth);
             let implied = label.kind != LabelKind::Loop
                 && matches!(
-                    self.fate(&label.cont.clone(), st),
+                    self.label_fate(&label.cont.clone(), depth, st),
                     Fate::Panic(code) if self.implicit(code, &index)
                 );
             if !implied {
@@ -921,6 +1058,7 @@ impl<'m> Exec<'m> {
     /// The state where `incoming` paths meet. Values they disagree on become variables,
     /// assigned on each path; memory they disagree on is forgotten.
     fn merge(&mut self, incoming: Vec<(State, EdgeId)>, arity: usize, base: Vec<S>) -> State {
+        self.ctx.next_merge += 1;
         let Some((first, _)) = incoming.first() else {
             // Nothing reaches here.
             return State {
@@ -936,6 +1074,21 @@ impl<'m> Exec<'m> {
         merged.live = true;
 
         if incoming.len() > 1 {
+            // Each path's memory, once, shared by everything that remembers it.
+            let memories: Vec<Rc<Memory>> = incoming
+                .iter()
+                .map(|(s, _)| Rc::new(s.mem.clone()))
+                .collect();
+            self.ctx.last_merge = Some(Merge {
+                id: self.ctx.next_merge,
+                calls: self.ctx.calls.len(),
+                paths: incoming
+                    .iter()
+                    .zip(&memories)
+                    .map(|((_, e), m)| (*e, m.clone()))
+                    .collect(),
+            });
+            self.ctx.merge_memories = memories;
             for i in 0..merged.locals.len() {
                 let values: Vec<S> = incoming.iter().map(|(s, _)| s.locals[i].clone()).collect();
                 merged.locals[i] = self.phi(&values, &incoming);
@@ -953,8 +1106,11 @@ impl<'m> Exec<'m> {
             let values: Vec<S> = incoming
                 .iter()
                 .map(|(s, _)| {
-                    s.stack
-                        .get(s.stack.len() + k - arity)
+                    // Short only on a path the module never takes (a stack made
+                    // polymorphic by a trap): any value will do.
+                    (s.stack.len() + k)
+                        .checked_sub(arity)
+                        .and_then(|i| s.stack.get(i))
                         .cloned()
                         .unwrap_or_else(|| sym::i32c(0))
                 })
@@ -978,7 +1134,50 @@ impl<'m> Exec<'m> {
         for (value, (_, e)) in values.iter().zip(incoming) {
             self.ctx.edges[*e].push(Stmt::Assign(var, value.clone()));
         }
+        let paths = values
+            .iter()
+            .zip(incoming)
+            .enumerate()
+            .map(|(i, (v, (_, e)))| {
+                let memory = matches!(**v, Sym::I32(_))
+                    .then(|| self.ctx.merge_memories.get(i).cloned())
+                    .flatten();
+                (v.clone(), *e, memory)
+            })
+            .collect();
+        let phi = Phi {
+            merge: self.ctx.next_merge,
+            paths,
+        };
+        self.ctx.phi_values.insert(var, phi);
         Rc::new(Sym::Var(var, ty))
+    }
+
+    /// The frame a pointer can only point into, when every value it may hold is an address
+    /// in that one frame: a pointer merged from two stack slots, say.
+    fn frame_of(&self, pointer: &Sym, depth: u32) -> Option<u32> {
+        if depth > 8 {
+            return None;
+        }
+        match pointer {
+            Sym::Sp(f, _) => Some(*f),
+            Sym::Bin(Ty::I32, BinOp::Add | BinOp::Sub, x, c) if c.is_const() => {
+                self.frame_of(x, depth + 1)
+            }
+            Sym::Select(_, a, b) => {
+                let f = self.frame_of(a, depth + 1)?;
+                (self.frame_of(b, depth + 1) == Some(f)).then_some(f)
+            }
+            Sym::Var(v, _) => {
+                let paths = &self.ctx.phi_values.get(v)?.paths;
+                let first = self.frame_of(&paths[0].0, depth + 1)?;
+                paths[1..]
+                    .iter()
+                    .all(|(value, _, _)| self.frame_of(value, depth + 1) == Some(first))
+                    .then_some(first)
+            }
+            _ => None,
+        }
     }
 
     fn looped(
@@ -997,14 +1196,14 @@ impl<'m> Exec<'m> {
             return;
         }
 
-        let snapshot = self.ctx.clone();
+        let snapshot = self.ctx.mark();
         let mut phi_locals: BTreeSet<usize> = BTreeSet::new();
         let mut phi_globals: BTreeSet<usize> = BTreeSet::new();
         let mut forgotten: Vec<Addr> = Vec::new();
 
         for pass in 0..MAX_LOOP_PASSES {
             if pass > 0 {
-                self.ctx = snapshot.clone();
+                self.ctx.rollback(&snapshot);
             }
             let last = pass + 1 == MAX_LOOP_PASSES;
             if last {
@@ -1137,12 +1336,16 @@ impl<'m> Exec<'m> {
         st: &mut State,
         out: &mut Vec<Stmt>,
     ) -> bool {
-        let snapshot = self.ctx.clone();
+        let snapshot = self.ctx.mark();
         let calls = self.ctx.calls.len();
         let mut state = entry.clone();
         let mut emitted = Vec::new();
 
         for _ in 0..MAX_UNROLL {
+            if self.unroll_fuel == 0 {
+                break;
+            }
+            self.unroll_fuel -= 1;
             let id = self.push_label(LabelKind::Loop, 0, rest.clone());
             self.ctx
                 .labels
@@ -1180,7 +1383,7 @@ impl<'m> Exec<'m> {
             }
         }
 
-        self.ctx = snapshot;
+        self.ctx.rollback(&snapshot);
         false
     }
 
@@ -1278,13 +1481,13 @@ impl<'m> Exec<'m> {
             Callee::Import(import) => {
                 let args = self.pop_n(st, import.ty.params.len());
                 if import.module == "fprime_v1" {
-                    self.host(&import.name, args, &import.ty, st, out);
+                    self.host(f, &import.name, args, &import.ty, st, out);
                 } else {
                     self.warn(format!(
-                        "imports {}.{}, which is not part of the F Prime host interface",
+                        "imports {:?}.{:?}, which is not part of the F Prime host interface",
                         import.module, import.name
                     ));
-                    self.raw_host(&import.name, args, &import.ty, st, out);
+                    self.raw_host(f, &import.name, args, &import.ty, st, out);
                 }
             }
             Callee::Defined(function) => {
@@ -1414,24 +1617,176 @@ impl<'m> Exec<'m> {
 
     /// The host wrote `size` bytes of buffer `buf` at `pointer`.
     fn host_wrote(&mut self, st: &mut State, pointer: &S, size: &S, buf: BufId) {
-        match (Addr::of(pointer, 0), size.as_i64()) {
+        match (Addr::of(pointer, 0), self.span(size)) {
             (Some(addr), Some(n)) => {
-                for i in 0..n as u32 {
+                for i in 0..n {
                     st.mem.set(addr.add(i), Byte::Host(buf, i));
                 }
             }
-            _ => st.mem.wipe(),
+            // Into a buffer chosen at run time: one frame's, if that is all it can be.
+            _ => match self.frame_of(pointer, 0) {
+                Some(f) => st.mem.forget_frame(f),
+                None => st.mem.wipe(),
+            },
         }
     }
 
     fn bytes_at(&self, st: &State, pointer: &S, len: &S) -> Option<Vec<Byte>> {
         let addr = Addr::of(pointer, 0)?;
-        let len = len.as_i64()? as u32;
+        let len = self.span(len)?;
         Some(st.mem.range(addr, len))
+    }
+
+    /// A command chosen by the path taken. LLVM merges the tails of branches that each
+    /// end in a command into one call: on a merged pointer (each branch's command in its
+    /// own data), a merged length (each branch encoding into the same scratch buffer), or
+    /// a `select` of two pointers. Each path's command is decoded in that path's memory and
+    /// sent in an arm of a `match` on a merge variable (or an `if` on the `select`).
+    fn command_per_path(
+        &mut self,
+        pointer: &S,
+        len: &S,
+        st: &State,
+        out: &mut Vec<Stmt>,
+    ) -> Option<S> {
+        let status = |exec: &mut Self, kinds: Vec<HostKind>, var: VarId| -> Vec<Vec<Stmt>> {
+            let mut ids = Vec::new();
+            let bodies = kinds
+                .into_iter()
+                .map(|kind| {
+                    let mut body = Vec::new();
+                    let id = exec.new_call(kind, &mut body);
+                    ids.push(id);
+                    body.push(Stmt::Assign(var, Rc::new(Sym::Status(id))));
+                    body
+                })
+                .collect();
+            exec.ctx.merged_status.insert(var, ids);
+            bodies
+        };
+
+        if let Sym::Select(c, a, b) = &**pointer {
+            let len = self.span(len)?;
+            let kinds = [a, b]
+                .iter()
+                .map(|p| self.command(&st.mem.range(Addr::Abs(p.as_i64()? as u32), len)))
+                .collect::<Option<Vec<HostKind>>>()?;
+            let var = self.var(Ty::I32, VarKind::Phi);
+            let mut bodies = status(self, kinds, var);
+            let otherwise = bodies.pop()?;
+            let then = bodies.pop()?;
+            out.push(Stmt::If(c.clone(), then, otherwise));
+            return Some(Rc::new(Sym::Var(var, Ty::I32)));
+        }
+
+        // The merge variables among pointer and length, which must be of one merge.
+        let phi = |s: &S| match &**s {
+            Sym::Var(v, _) => self.ctx.phi_values.get(v).map(|p| (s.clone(), p.clone())),
+            _ => None,
+        };
+        let merged: Vec<(S, Phi)> = [pointer, len].into_iter().filter_map(phi).collect();
+        if merged.windows(2).any(|w| w[0].1.merge != w[1].1.merge) {
+            return None;
+        }
+        // On a path into a merge, by the edge that carries it: what `s` held.
+        let value_on = |s: &S, edge: EdgeId| -> Option<i64> {
+            match merged.iter().find(|(v, _)| v == s) {
+                Some((_, p)) => p.paths.iter().find(|(_, e, _)| *e == edge)?.0.as_i64(),
+                None => s.as_i64(),
+            }
+        };
+        let decode =
+            |exec: &mut Self, merge: usize, edge: EdgeId, on_path: &Memory| -> Option<HostKind> {
+                let address = value_on(pointer, edge)? as u32;
+                let length = exec.span(&sym::i64c(value_on(len, edge)?))?;
+                // On a path, a merge variable is what that path assigned it.
+                let assigned: Vec<(Sym, S)> = exec
+                    .ctx
+                    .phi_values
+                    .iter()
+                    .filter(|(_, p)| p.merge == merge)
+                    .filter_map(|(v, p)| {
+                        let (value, _, _) = p.paths.iter().find(|(_, e, _)| *e == edge)?;
+                        Some((Sym::Var(*v, value.ty()), value.clone()))
+                    })
+                    .collect();
+                let on_this_path = |byte: Byte| match byte {
+                    Byte::Part(v, i) => {
+                        let v = assigned
+                            .iter()
+                            .fold(v, |v, (from, to)| v.substitute(from, to));
+                        match v.const_bytes() {
+                            Some(c) => Byte::Known(c[i as usize]),
+                            None => Byte::Part(v, i),
+                        }
+                    }
+                    other => other,
+                };
+                // Bytes written since the merge are as they are now; the rest, as on the path.
+                let bytes: Vec<Byte> = (0..length)
+                    .map(|j| match st.mem.get(Addr::Abs(address).add(j)) {
+                        Byte::Unknown => on_path.get(Addr::Abs(address).add(j)),
+                        known => on_this_path(known),
+                    })
+                    .collect();
+                exec.command(&bytes)
+            };
+
+        // Just after a merge, with nothing sent since: each path's command goes back to the
+        // end of that path, as the source had it, where its arguments are all in scope.
+        if let Some(last) = self.ctx.last_merge.clone()
+            && last.calls == self.ctx.calls.len()
+            && merged.iter().all(|(_, p)| p.merge == last.id)
+        {
+            let kinds = last
+                .paths
+                .iter()
+                .map(|(edge, memory)| decode(self, last.id, *edge, memory))
+                .collect::<Option<Vec<HostKind>>>();
+            if let Some(kinds) = kinds {
+                let var = self.var(Ty::I32, VarKind::Phi);
+                let bodies = status(self, kinds, var);
+                for (body, (edge, _)) in bodies.into_iter().zip(&last.paths) {
+                    self.ctx.edges[*edge].extend(body);
+                }
+                return Some(Rc::new(Sym::Var(var, Ty::I32)));
+            }
+        }
+
+        // Otherwise a `match` on a merge variable whose value tells the paths apart.
+        let (scrutinee, chosen) = merged.iter().find(|(_, p)| {
+            let tags: Vec<_> = p.paths.iter().map(|(v, _, _)| v.as_i64()).collect();
+            tags.iter().all(Option::is_some)
+                && (0..tags.len()).all(|i| (0..i).all(|j| tags[i] != tags[j]))
+        })?;
+        let mut tags: Vec<u32> = chosen
+            .paths
+            .iter()
+            .map(|(v, _, _)| v.as_i64().map(|t| t as u32))
+            .collect::<Option<_>>()?;
+        let mut kinds = Vec::new();
+        for (_, edge, memory) in &chosen.paths {
+            kinds.push(decode(self, chosen.merge, *edge, memory.as_deref()?)?);
+        }
+        let var = self.var(Ty::I32, VarKind::Phi);
+        let mut bodies = status(self, kinds, var);
+        let default = bodies.pop()?;
+        tags.pop();
+        let arms = tags.into_iter().map(|t| vec![t]).zip(bodies).collect();
+        out.push(Stmt::Match(scrutinee.clone(), arms, default));
+        Some(Rc::new(Sym::Var(var, Ty::I32)))
+    }
+
+    /// A buffer length a host call was given, if it is a constant that fits the module's
+    /// memory. A longer one traps on board; here it is too long to follow byte by byte.
+    fn span(&self, len: &S) -> Option<u32> {
+        let len = u64::try_from(len.as_i64()?).ok()?;
+        (len <= self.module.memory_bytes).then_some(len as u32)
     }
 
     fn host(
         &mut self,
+        import: u32,
         name: &str,
         args: Vec<S>,
         ty: &FuncType,
@@ -1440,22 +1795,26 @@ impl<'m> Exec<'m> {
     ) {
         match (name, args.as_slice()) {
             ("cmd", [pointer, len]) => {
-                let kind = match self.bytes_at(st, pointer, len) {
-                    Some(bytes) => self.command(&bytes),
-                    None => None,
-                };
-                let Some(kind) = kind else {
-                    return self.raw_host(name, args, ty, st, out);
-                };
-                let id = self.new_call(kind, out);
-                st.stack.push(Rc::new(Sym::Status(id)));
+                let bytes = self.bytes_at(st, pointer, len);
+                let kind = bytes.as_ref().and_then(|b| self.command(b));
+                if let Some(kind) = kind {
+                    let id = self.new_call(kind, out);
+                    st.stack.push(Rc::new(Sym::Status(id)));
+                } else if let Some(status) = self.command_per_path(pointer, len, st, out) {
+                    st.stack.push(status);
+                } else if let Some(kind) = bytes.as_ref().and_then(|b| self.raw_command(b)) {
+                    let id = self.new_call(kind, out);
+                    st.stack.push(Rc::new(Sym::Status(id)));
+                } else {
+                    self.raw_host(import, name, args, ty, st, out);
+                }
             }
             ("tlm", [id, time_ptr, time_size, value_ptr, value_size]) => {
                 let channel = id
                     .as_i64()
                     .and_then(|id| self.channels.get(&(id as u64)).copied());
                 let (Some(dictionary), Some(channel)) = (self.dictionary, channel) else {
-                    return self.raw_host(name, args, ty, st, out);
+                    return self.raw_host(import, name, args, ty, st, out);
                 };
                 let channel = &dictionary.telemetry_channels[channel];
                 let call = self.ctx.calls.len();
@@ -1485,7 +1844,7 @@ impl<'m> Exec<'m> {
                     .as_i64()
                     .and_then(|id| self.parameters.get(&(id as u64)).copied());
                 let (Some(dictionary), Some(parameter)) = (self.dictionary, parameter) else {
-                    return self.raw_host(name, args, ty, st, out);
+                    return self.raw_host(import, name, args, ty, st, out);
                 };
                 let parameter = &dictionary.parameters[parameter];
                 let call = self.ctx.calls.len();
@@ -1543,7 +1902,7 @@ impl<'m> Exec<'m> {
                             "an event whose message is formatted at run time was left as a \
                              raw host call",
                         );
-                        self.raw_host(name, args, ty, st, out)
+                        self.raw_host(import, name, args, ty, st, out)
                     }
                 }
             }
@@ -1569,7 +1928,7 @@ impl<'m> Exec<'m> {
             }
             ("serial_send", [port, pointer, len]) => {
                 let Some(bytes) = self.bytes_at(st, pointer, len) else {
-                    return self.raw_host(name, args, ty, st, out);
+                    return self.raw_host(import, name, args, ty, st, out);
                 };
                 let ty_of = SerialTy::of_size(bytes.len() as u32);
                 let value = match &ty_of {
@@ -1587,7 +1946,7 @@ impl<'m> Exec<'m> {
                         .collect(),
                 };
                 let Some(value) = value else {
-                    return self.raw_host(name, args, ty, st, out);
+                    return self.raw_host(import, name, args, ty, st, out);
                 };
                 self.new_call(
                     HostKind::SerialSend {
@@ -1600,7 +1959,7 @@ impl<'m> Exec<'m> {
             }
             ("serial_recv", [port, pointer, size, written, block]) => {
                 let (Some(n), Some(block)) = (size.as_i64(), block.as_i64()) else {
-                    return self.raw_host(name, args, ty, st, out);
+                    return self.raw_host(import, name, args, ty, st, out);
                 };
                 let serial = SerialTy::of_size(n as u32);
                 let call = self.ctx.calls.len();
@@ -1619,12 +1978,13 @@ impl<'m> Exec<'m> {
                 self.host_wrote(st, written, &sym::i32c(4), count);
                 st.stack.push(Rc::new(Sym::Status(call)));
             }
-            _ => self.raw_host(name, args, ty, st, out),
+            _ => self.raw_host(import, name, args, ty, st, out),
         }
     }
 
     fn raw_host(
         &mut self,
+        import: u32,
         name: &str,
         args: Vec<S>,
         ty: &FuncType,
@@ -1632,19 +1992,29 @@ impl<'m> Exec<'m> {
         out: &mut Vec<Stmt>,
     ) {
         self.warn(format!(
-            "a `{name}` host call could not be lifted and is called directly"
+            "a {name:?} host call could not be lifted and is called directly"
         ));
         let returns = !ty.results.is_empty();
         let id = self.new_call(
             HostKind::Raw {
-                name: name.to_string(),
+                import,
                 args,
                 returns,
             },
             out,
         );
-        // It may have written anywhere it was given a pointer to.
-        st.mem.wipe();
+        // One that writes may have written anywhere it was given a pointer to; one that
+        // only reads (a command, an event, a send) leaves memory as it was.
+        let reads_only = self.module.imports.get(import as usize).is_some_and(|i| {
+            i.module == "fprime_v1"
+                && matches!(
+                    i.name.as_str(),
+                    "cmd" | "event" | "serial_send" | "rsleep" | "asleep" | "exit" | "panic"
+                )
+        });
+        if !reads_only {
+            st.mem.wipe();
+        }
         if returns {
             st.stack.push(Rc::new(Sym::Status(id)));
         }
@@ -1658,10 +2028,11 @@ impl<'m> Exec<'m> {
 
     /// Decode an encoded command against the dictionary.
     fn command(&mut self, bytes: &[Byte]) -> Option<HostKind> {
-        if let Some(kind) = self.decode_command(bytes, 0) {
-            return Some(kind);
-        }
-        // Not decodable: send the bytes as they are, if each is at least expressible.
+        self.decode_command(bytes, 0)
+    }
+
+    /// A command the dictionary cannot describe, as its bytes, if each is expressible.
+    fn raw_command(&mut self, bytes: &[Byte]) -> Option<HostKind> {
         let values: Option<Vec<S>> = bytes
             .iter()
             .map(|b| memory::assemble_be(std::slice::from_ref(b), Ty::I32))
@@ -1670,6 +2041,27 @@ impl<'m> Exec<'m> {
             self.warn("a command the dictionary does not describe is sent as raw bytes");
         }
         values.map(HostKind::RawCommand)
+    }
+
+    fn is_enum_field(&self, value: &Sym, enum_name: &str) -> bool {
+        // Through the masks and zero extensions LLVM adds once it knows the range.
+        let value = match value {
+            Sym::Bin(_, BinOp::And, x, m) if m.is_const() => x,
+            Sym::Un(_, UnOp::ExtendI32U | UnOp::Wrap, x) => x,
+            _ => return self.is_enum_leaf(value, enum_name),
+        };
+        self.is_enum_field(value, enum_name)
+    }
+
+    fn is_enum_leaf(&self, value: &Sym, enum_name: &str) -> bool {
+        let (Sym::Value(b, off, len) | Sym::Raw(b, off, len @ 1)) = value else {
+            return false;
+        };
+        let leaf = self.ctx.bufs[*b]
+            .layout
+            .as_ref()
+            .and_then(|l| l.leaf_at(*off, *len).map(|(_, leaf)| leaf.clone()));
+        matches!(leaf, Some(Layout::Enum { name, .. }) if name == enum_name)
     }
 
     fn decode_command(&self, bytes: &[Byte], depth: usize) -> Option<HostKind> {
@@ -1715,7 +2107,9 @@ impl<'m> Exec<'m> {
         let mut args = Vec::new();
         for param in &command.formal_params {
             let layout = layout::of(dictionary, &param.type_name)?;
-            args.push(decode(&layout, bytes, &mut at)?);
+            args.push(decode(&layout, bytes, &mut at, &|s, name| {
+                self.is_enum_field(s, name)
+            })?);
         }
         if at != bytes.len() {
             return None;
@@ -1802,7 +2196,11 @@ fn split(bytes: &[Byte], cond: &S, truth: bool) -> Vec<Byte> {
 }
 
 /// Decode one value of `layout` at `at`, advancing it.
-fn decode(layout: &Layout, bytes: &[Byte], at: &mut usize) -> Option<Arg> {
+/// Whether a computed value is a host field of the named enumeration: the only computed
+/// value a Rust enum argument can be.
+type EnumField<'a> = &'a dyn Fn(&Sym, &str) -> bool;
+
+fn decode(layout: &Layout, bytes: &[Byte], at: &mut usize, enum_field: EnumField) -> Option<Arg> {
     use fprime_dictionary::FloatKind;
     let take = |at: &mut usize, n: usize| -> Option<&[Byte]> {
         let slice = bytes.get(*at..*at + n)?;
@@ -1862,7 +2260,11 @@ fn decode(layout: &Layout, bytes: &[Byte], at: &mut usize) -> Option<Arg> {
                 }
                 None => {
                     let t = if n > 4 { Ty::I64 } else { Ty::I32 };
-                    Some(Arg::Sym(memory::assemble_be(slice, t)?, layout.clone()))
+                    let value = memory::assemble_be(slice, t)?;
+                    if !enum_field(&value, enum_name) {
+                        return None;
+                    }
+                    Some(Arg::Sym(value, layout.clone()))
                 }
             }
         }
@@ -1877,14 +2279,16 @@ fn decode(layout: &Layout, bytes: &[Byte], at: &mut usize) -> Option<Arg> {
         }
         Layout::Array { element, len, .. } => {
             let items = (0..*len)
-                .map(|_| decode(element, bytes, at))
+                .map(|_| decode(element, bytes, at, enum_field))
                 .collect::<Option<Vec<_>>>()?;
             Some(Arg::Array(items))
         }
         Layout::Struct { name, members } => {
             let fields = members
                 .iter()
-                .map(|(field, member)| Some((field.clone(), decode(member, bytes, at)?)))
+                .map(|(field, member)| {
+                    Some((field.clone(), decode(member, bytes, at, enum_field)?))
+                })
                 .collect::<Option<Vec<_>>>()?;
             Some(Arg::Struct(name.clone(), fields))
         }

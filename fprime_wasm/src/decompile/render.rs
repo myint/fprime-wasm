@@ -256,9 +256,10 @@ impl R {
         }
     }
 
-    /// As the left operand of `<` or `<<`, where a trailing cast reads as generics.
+    /// As the left operand of `<` or `<<`, where a trailing cast reads as generics: not
+    /// only `x as u32 < 3` but `a ^ x as u32 < 3`, whose last operand is the cast.
     fn before_angle(&self, prec: u8) -> String {
-        if self.prec == CAST {
+        if self.prec == CAST || (self.prec >= prec && ends_with_cast(&self.text)) {
             format!("({})", self.text)
         } else {
             self.at(prec)
@@ -277,6 +278,38 @@ enum Binding {
 enum Mode {
     Checked,
     Permissive,
+    /// Depends on the path that got here: the next command says which it needs.
+    Unknown,
+}
+
+/// An import called as it is, through a declaration of its own.
+struct RawImport {
+    module: String,
+    name: String,
+    params: Vec<Ty>,
+    results: Vec<Ty>,
+}
+
+impl RawImport {
+    /// A Rust name for it. The import's own name may be anything at all; the
+    /// declaration's `link_name` carries it.
+    fn ident(&self, index: u32) -> String {
+        let clean: String = self
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let starts_well = clean.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        if self.module == "fprime_v1"
+            && clean == self.name
+            && starts_well
+            && !KEYWORDS.contains(&clean.as_str())
+        {
+            clean
+        } else {
+            format!("import{index}_{clean}")
+        }
+    }
 }
 
 /// Everything shared by the functions of one module.
@@ -287,8 +320,9 @@ pub struct File<'a> {
     pub crate_name: String,
     pub source_name: String,
     pub warnings: Vec<String>,
-    /// `fprime_v1` imports called directly, by name: their parameter and result types.
-    raw_imports: BTreeMap<String, (Vec<Ty>, Vec<Ty>)>,
+    /// Imports called directly, by function index: module, name, parameter and result
+    /// types.
+    raw_imports: BTreeMap<u32, RawImport>,
     globals: BTreeMap<u32, (Ty, Option<i64>)>,
     helpers: BTreeSet<&'static str>,
 }
@@ -323,12 +357,17 @@ impl<'a> File<'a> {
     ) -> String {
         // Imports called directly get a declaration of their own, with their signature.
         for call in self.calls {
-            if let HostKind::Raw { name, .. } = &call.kind
-                && let Some(import) = module.imports.iter().find(|i| i.name == *name)
+            if let HostKind::Raw { import, .. } = &call.kind
+                && let Some(i) = module.imports.get(*import as usize)
             {
                 self.raw_imports.insert(
-                    name.clone(),
-                    (import.ty.params.clone(), import.ty.results.clone()),
+                    *import,
+                    RawImport {
+                        module: i.module.clone(),
+                        name: i.name.clone(),
+                        params: i.ty.params.clone(),
+                        results: i.ty.results.clone(),
+                    },
                 );
             }
         }
@@ -361,6 +400,11 @@ impl<'a> File<'a> {
             writeln!(out, "//!").unwrap();
             writeln!(out, "//! Not everything could be lifted:").unwrap();
             for w in &self.warnings {
+                // One comment line each, whatever a module's names hold.
+                let w: String = w
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
                 writeln!(out, "//! - {w}").unwrap();
             }
         }
@@ -378,19 +422,33 @@ impl<'a> File<'a> {
 
     fn support(&self) -> String {
         let mut out = String::new();
-        if !self.raw_imports.is_empty() {
-            out.push_str("\n#[link(wasm_import_module = \"fprime_v1\")]\nunsafe extern \"C\" {\n");
-            for (name, (params, results)) in &self.raw_imports {
-                let params: Vec<String> = params
+        let modules: BTreeSet<&str> = self
+            .raw_imports
+            .values()
+            .map(|i| i.module.as_str())
+            .collect();
+        for module in modules {
+            writeln!(
+                out,
+                "\n#[link(wasm_import_module = {module:?})]\nunsafe extern \"C\" {{"
+            )
+            .unwrap();
+            for (index, import) in self.raw_imports.iter().filter(|(_, i)| i.module == module) {
+                let params: Vec<String> = import
+                    .params
                     .iter()
                     .enumerate()
                     .map(|(i, t)| format!("a{i}: {}", t.rust()))
                     .collect();
-                let ret = match results.first() {
+                let ret = match import.results.first() {
                     Some(t) => format!(" -> {}", t.rust()),
                     None => String::new(),
                 };
-                writeln!(out, "    fn {name}({}){ret};", params.join(", ")).unwrap();
+                let ident = import.ident(*index);
+                if ident != import.name {
+                    writeln!(out, "    #[link_name = {:?}]", import.name).unwrap();
+                }
+                writeln!(out, "    fn {ident}({}){ret};", params.join(", ")).unwrap();
             }
             out.push_str("}\n");
         }
@@ -954,7 +1012,35 @@ impl<'f, 'a> Func<'f, 'a> {
         }
     }
 
+    /// [`Self::stmt_inner`], keeping the fail mode honest across control flow: if anything
+    /// inside a compound statement runs in a different mode, which mode holds after it (and,
+    /// for a loop, at the top of its body) depends on the path.
     fn stmt(&mut self, stmt: &Stmt, mode: &mut Mode) {
+        let compound = matches!(
+            stmt,
+            Stmt::If(..) | Stmt::Block(..) | Stmt::Loop(..) | Stmt::Match(..)
+        );
+        if !compound {
+            return self.stmt_inner(stmt, mode);
+        }
+        let before = *mode;
+        let mut uniform = true;
+        tidy::walk(std::slice::from_ref(stmt), &mut |s| {
+            if let Stmt::Host(c) = s
+                && let Some(m) = self.modes.get(c)
+                && Some(*m) != Some(before).filter(|b| *b != Mode::Unknown)
+            {
+                uniform = false;
+            }
+        });
+        if !uniform && matches!(stmt, Stmt::Loop(..)) {
+            *mode = Mode::Unknown;
+        }
+        self.stmt_inner(stmt, mode);
+        *mode = if uniform { before } else { Mode::Unknown };
+    }
+
+    fn stmt_inner(&mut self, stmt: &Stmt, mode: &mut Mode) {
         match stmt {
             Stmt::Let(v, value) => {
                 let r = self.expr(value, None);
@@ -1021,6 +1107,8 @@ impl<'f, 'a> Func<'f, 'a> {
                 } else {
                     (self.cond(c), then, els)
                 };
+                // Each arm starts in the mode the `if` was entered in.
+                let start = *mode;
                 self.nested(&format!("if {cond} {{"), then, mode);
                 let mut els = els;
                 loop {
@@ -1031,10 +1119,12 @@ impl<'f, 'a> Func<'f, 'a> {
                         }
                         [Stmt::If(c2, t2, e2)] => {
                             let cond = self.cond(c2);
+                            *mode = start;
                             self.nested(&format!("}} else if {cond} {{"), t2, mode);
                             els = e2;
                         }
                         _ => {
+                            *mode = start;
                             self.nested("} else {", els, mode);
                             self.line("}");
                             break;
@@ -1091,11 +1181,14 @@ impl<'f, 'a> Func<'f, 'a> {
                 let scrutinee = self.expr(s, Some(&Rt::Int(IntegerKind::U32)));
                 self.line(&format!("match {} {{", scrutinee.text));
                 self.depth += 1;
+                let start = *mode;
                 for (cases, arm) in arms {
                     let pattern: Vec<String> = cases.iter().map(u32::to_string).collect();
+                    *mode = start;
                     self.nested(&format!("{} => {{", pattern.join(" | ")), arm, mode);
                     self.line("}");
                 }
+                *mode = start;
                 self.nested("_ => {", default, mode);
                 self.line("}");
                 self.depth -= 1;
@@ -1191,6 +1284,7 @@ impl<'f, 'a> Func<'f, 'a> {
                     let line = match want {
                         Mode::Checked => "set_fail_mode(FailMode::Checked);",
                         Mode::Permissive => "set_fail_mode(FailMode::Permissive);",
+                        Mode::Unknown => unreachable!("a command's own mode is known"),
                     };
                     self.line(line);
                     *mode = want;
@@ -1207,6 +1301,7 @@ impl<'f, 'a> Func<'f, 'a> {
                     let line = match want {
                         Mode::Checked => "set_fail_mode(FailMode::Checked);",
                         Mode::Permissive => "set_fail_mode(FailMode::Permissive);",
+                        Mode::Unknown => unreachable!("a command's own mode is known"),
                     };
                     self.line(line);
                     *mode = want;
@@ -1285,16 +1380,14 @@ impl<'f, 'a> Func<'f, 'a> {
                 self.line(&line);
             }
             HostKind::Raw {
-                name,
+                import,
                 args,
                 returns,
             } => {
-                let params = self
-                    .file
-                    .raw_imports
-                    .get(name)
-                    .map(|(p, _)| p.clone())
-                    .unwrap_or_default();
+                let (params, name) = match self.file.raw_imports.get(import) {
+                    Some(raw) => (raw.params.clone(), raw.ident(*import)),
+                    None => (vec![], format!("import{import}")),
+                };
                 let args: Vec<String> = args
                     .iter()
                     .enumerate()
@@ -1322,15 +1415,18 @@ impl<'f, 'a> Func<'f, 'a> {
         }
     }
 
+    /// The handle for a serial port: declared once up front when the port is a constant;
+    /// otherwise made where it is used, from the value it is computed from.
     fn port(&mut self, direction: &str, port: &S, ty: &SerialTy) -> String {
-        let index = match port.as_i64() {
-            Some(i) => i.to_string(),
-            None => self.expr(port, Some(&Rt::Int(IntegerKind::I32))).text,
+        let Some(index) = port.as_i64() else {
+            let index = self.expr(port, Some(&Rt::Int(IntegerKind::I32))).text;
+            return format!("{direction}!({}, {index})", ty.rust());
         };
-        let name = if port.is_const() {
-            format!("{direction}_{index}")
+        // `-1` is a port only a broken module names; it still needs a name.
+        let name = if index < 0 {
+            format!("{direction}_neg{}", index.unsigned_abs())
         } else {
-            format!("{direction}_port")
+            format!("{direction}_{index}")
         };
         self.ports
             .entry(name.clone())
@@ -1410,11 +1506,11 @@ impl<'f, 'a> Func<'f, 'a> {
             },
             Sym::Value(b, off, len) => self
                 .field(*b, *off, *len)
-                .map(|(_, rt)| rt)
+                .map(|(_, rt)| unsigned_bits(rt, s.ty()))
                 .unwrap_or_else(|| wasm_rt(s.ty())),
             Sym::Raw(b, off, len) if *len == 1 => self
                 .field(*b, *off, *len)
-                .map(|(_, rt)| rt)
+                .map(|(_, rt)| unsigned_bits(rt, s.ty()))
                 .unwrap_or_else(|| wasm_rt(s.ty())),
             Sym::Raw(..) => wasm_rt(s.ty()),
             Sym::Bin(ty, op, a, b) => {
@@ -1618,14 +1714,14 @@ impl<'f, 'a> Func<'f, 'a> {
                 _ => R::new(self.name(Binding::Status(*c)), self.nat(s), ATOM),
             },
             Sym::Value(b, off, len) => match self.field_prec(*b, *off, *len) {
-                Some((text, rt, prec)) => R::new(text, rt, prec),
+                Some((text, rt, prec)) => zero_extended(R::new(text, rt, prec), s.ty()),
                 None => self.wire(*b, *off, *len, true),
             },
             Sym::Raw(b, off, len) => {
                 if *len == 1
                     && let Some((text, rt)) = self.field(*b, *off, *len)
                 {
-                    return R::new(text, rt, ATOM);
+                    return zero_extended(R::new(text, rt, ATOM), s.ty());
                 }
                 if self.bufs()[*b].role == BufRole::Written {
                     // The byte count a receive wrote: the size of the message, since
@@ -1645,7 +1741,10 @@ impl<'f, 'a> Func<'f, 'a> {
                         } else {
                             text
                         };
-                        R::new(format!("{text}.swap_bytes()"), Rt::Int(k), ATOM)
+                        zero_extended(
+                            R::new(format!("{text}.swap_bytes()"), Rt::Int(k), ATOM),
+                            s.ty(),
+                        )
                     }
                     _ => self.wire(*b, *off, *len, false),
                 }
@@ -1828,9 +1927,37 @@ impl<'f, 'a> Func<'f, 'a> {
                     _ => "i32",
                 };
                 // Sign-extending a signed field of that width is just widening it.
+                // Through zero extensions, and masks that keep the bits extended.
+                let low = (1i64 << bits) - 1;
                 let mut inner_sym = a;
-                while let Sym::Un(_, UnOp::ExtendI32U | UnOp::Wrap, x) = &**inner_sym {
-                    inner_sym = x;
+                loop {
+                    match &**inner_sym {
+                        Sym::Un(_, UnOp::ExtendI32U | UnOp::Wrap, x) => inner_sym = x,
+                        Sym::Bin(_, BinOp::And, x, m)
+                            if m.as_i64().is_some_and(|m| m & low == low) =>
+                        {
+                            inner_sym = x
+                        }
+                        _ => break,
+                    }
+                }
+                // A single byte reads the same either way round.
+                let field = match &**inner_sym {
+                    Sym::Value(b, off, len) => Some((*b, *off, *len)),
+                    Sym::Raw(b, off, 1) => Some((*b, *off, 1)),
+                    _ => None,
+                };
+                if let Some((b, off, len)) = field
+                    && len * 8 == u32::from(bits)
+                    && let Some((text, Rt::Int(k), prec)) = self.field_prec(b, off, len)
+                    && layout::int_signed(k)
+                {
+                    let field = R::new(text, Rt::Int(k), prec);
+                    return R::new(
+                        format!("{} as {}", field.at(CAST), ty.rust()),
+                        wasm_rt(ty),
+                        CAST,
+                    );
                 }
                 if let Rt::Int(k) = self.nat(inner_sym)
                     && layout::int_bytes(k) * 8 == u32::from(bits)
@@ -2181,6 +2308,17 @@ impl<'f, 'a> Func<'f, 'a> {
     }
 }
 
+/// Whether `text` ends in `… as T`, outside any brackets.
+fn ends_with_cast(text: &str) -> bool {
+    let Some((_, ty)) = text.rsplit_once(" as ") else {
+        return false;
+    };
+    !ty.is_empty()
+        && ty
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+}
+
 /// A statement list's identity, for the scope it is printed as.
 fn key(stmts: &[Stmt]) -> usize {
     stmts.as_ptr() as usize
@@ -2194,6 +2332,29 @@ fn tidy_mentions(body: &[Stmt], label: LabelId) -> bool {
         }
     });
     found
+}
+
+/// A host read is the zero-extended bits of its field: a narrow signed field reads as its
+/// unsigned counterpart, or widening it would sign-extend where the module did not.
+fn unsigned_bits(rt: Rt, ty: Ty) -> Rt {
+    match rt {
+        Rt::Int(k) if layout::int_signed(k) && layout::int_bytes(k) < ty.bytes() => {
+            Rt::Int(int_kind(layout::int_bytes(k), false))
+        }
+        other => other,
+    }
+}
+
+/// [`unsigned_bits`], for a printed field.
+fn zero_extended(r: R, ty: Ty) -> R {
+    match unsigned_bits(r.rt.clone(), ty) {
+        Rt::Int(u) if r.rt != Rt::Int(u) => R::new(
+            format!("{} as {}", r.at(CAST), layout::int_rust(u)),
+            Rt::Int(u),
+            CAST,
+        ),
+        _ => r,
+    }
 }
 
 /// `r` as a value of type `want`.

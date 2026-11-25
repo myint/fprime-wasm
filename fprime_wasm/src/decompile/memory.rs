@@ -99,6 +99,12 @@ impl Memory {
         self.image = None;
     }
 
+    /// Forget one frame: something wrote it at an offset the decompiler cannot follow.
+    pub fn forget_frame(&mut self, frame: u32) {
+        self.bytes
+            .retain(|addr, _| !matches!(addr, Addr::Frame(f, _) if *f == frame));
+    }
+
     /// Bytes on which `self` and `other` disagree.
     pub fn differences(&self, other: &Memory) -> Vec<Addr> {
         let mut keys: Vec<Addr> = self

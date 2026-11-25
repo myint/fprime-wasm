@@ -61,6 +61,9 @@ pub fn decompile(
         .exports
         .get("main")
         .context("the module exports no `main`; a sequence's entry point is `main`")?;
+    if module.function(main).is_none() {
+        anyhow::bail!("the module's `main` is an import, not a function it defines");
+    }
 
     let mut exec = exec::Exec::new(&module, dictionary);
     let mut functions = vec![exec.function(main, true)];

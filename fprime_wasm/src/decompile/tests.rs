@@ -127,8 +127,9 @@ fn without_a_dictionary_a_command_is_its_bytes() {
 }
 
 #[test]
-fn a_loop_with_a_known_trip_count_is_unrolled() {
-    // Three sends of the same command, by a counted loop.
+fn a_counted_loop_around_a_host_call_stays_a_loop() {
+    // Unrolled, each copy of the call would get stack of its own: found by
+    // `decompile_diff`, where three unrolled `SEND_NAMES` overran the guest stack.
     let wat = r#"
 (module
   (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
@@ -143,7 +144,32 @@ fn a_loop_with_a_known_trip_count_is_unrolled() {
     let body = main_body(wat, Some(&dictionary()));
     assert_eq!(
         body.matches("CdhCore.cmdDisp.CMD_NO_OP();").count(),
-        3,
+        1,
+        "{body}"
+    );
+    assert!(body.contains("loop {"), "{body}");
+}
+
+#[test]
+fn a_counted_copy_loop_is_unrolled() {
+    // Five bytes copied into a command buffer by a counted loop, the way string truncation
+    // compiles: unrolled, the command decodes.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main") (local $i i32)
+    (loop $copy
+      (i32.store8 offset=106 (local.get $i) (i32.load8_u offset=200 (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $copy (i32.lt_u (local.get $i) (i32.const 5))))
+    (drop (call $cmd (i32.const 100) (i32.const 11))))
+  (data (i32.const 100) "\01\00\00\01\00\05")
+  (data (i32.const 200) "hello"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(
+        body.contains("CdhCore.cmdDisp.CMD_NO_OP_STRING(\"hello\");"),
         "{body}"
     );
     assert!(!body.contains("loop"), "{body}");
@@ -179,4 +205,488 @@ fn a_module_without_main_is_an_error() {
     .err()
     .expect("no main");
     assert!(err.to_string().contains("no `main`"), "{err}");
+}
+
+// Regressions found by `crates/decompile_fuzz`.
+
+fn decompiled(wat: &str, dictionary: Option<&Dictionary>) -> anyhow::Result<String> {
+    let wasm = wat::parse_str(wat).expect("valid wat");
+    decompile(
+        &wasm,
+        dictionary,
+        &Options {
+            crate_name: "seq".into(),
+            source_name: "test.wasm".into(),
+        },
+    )
+    .map(|d| d.source)
+}
+
+#[test]
+fn a_cast_ending_the_left_of_a_comparison_is_parenthesised() {
+    // `a ^ x as u32 < 3` reads as generics; it has to be `(a ^ x as u32) < 3`. The load
+    // is past the module's memory, so it stays a real load.
+    let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $x i32)
+    (local.set $x (i32.load (i32.const 70000)))
+    (if (i32.lt_u
+          (i32.xor (i32.shr_u (local.get $x) (i32.const 8)) (local.get $x))
+          (i32.const 3))
+      (then (call $rsleep (i64.const 1))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(!body.contains(" as u32 <"), "{body}");
+}
+
+#[test]
+fn an_invalid_module_is_refused_not_a_crash() {
+    let wat = r#"(module (func (export "main") (drop (local.get 7))))"#;
+    let err = decompiled(wat, None).expect_err("refused");
+    assert!(err.to_string().contains("not a valid WebAssembly"), "{err}");
+}
+
+#[test]
+fn a_branch_to_the_function_body_returns() {
+    let body = main_body(r#"(module (func (export "main") (br 0)))"#, None);
+    assert!(
+        !body.contains("panic") && !body.contains("unreachable"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_host_buffer_longer_than_memory_is_not_followed_byte_by_byte() {
+    // A 2 GiB telemetry value: the decompiler must not walk it.
+    let wat = r#"
+(module
+  (import "fprime_v1" "tlm" (func $tlm (param i64 i32 i32 i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main")
+    (drop (call $tlm (i64.const 16777216) (i32.const 0) (i32.const 11) (i32.const 16)
+                     (i32.const 0x7fffffff)))))
+"#;
+    let started = std::time::Instant::now();
+    decompiled(wat, Some(&dictionary())).expect("decompiles");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn an_import_name_that_is_not_an_identifier_is_linked_by_name() {
+    let wat = r#"
+(module
+  (import "fprime_v1" "pan\nc" (func $odd (param i32)))
+  (import "elsewhere" "go" (func $go))
+  (func (export "main") (call $go) (call $odd (i32.const 2))))
+"#;
+    let source = decompiled(wat, None).expect("decompiles");
+    assert!(source.contains("#[link_name = \"pan\\nc\"]"), "{source}");
+    assert!(
+        source.contains("#[link(wasm_import_module = \"elsewhere\")]"),
+        "{source}"
+    );
+    // Every warning is one comment line.
+    assert!(source.lines().all(|l| !l.starts_with("c` ")), "{source}");
+}
+
+#[test]
+fn a_serial_port_computed_at_run_time_is_opened_where_it_is_used() {
+    let wat = r#"
+(module
+  (import "fprime_v1" "serial_send" (func $send (param i32 i32 i32)))
+  (memory 1)
+  (func (export "main")
+    (call $send (i32.load (i32.const 70000)) (i32.const 16) (i32.const 4))))
+"#;
+    let body = main_body(wat, None);
+    let load = body.find("let t0").expect("the port is loaded");
+    let open = body.find("serial_out!(").expect("a port is opened");
+    assert!(load < open, "{body}");
+}
+
+#[test]
+fn a_checked_command_whose_failure_branches_out_through_loops() {
+    // The failure path leaves an inner block, falls out of the loop, and branches on to
+    // the block whose end is the `CmdFailed` panic: still the library's check.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "panic" (func $panic (param i32)))
+  (memory 1)
+  (func (export "main")
+    (block $fail
+      (block $ok
+        (loop $again
+          (block $bad
+            (br_if $bad (call $cmd (i32.const 16) (i32.const 4)))
+            (br $ok)))
+        (br $fail))
+      (return))
+    (call $panic (i32.const 2))
+    (unreachable))
+  (data (i32.const 16) "\01\00\00\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("CdhCore.cmdDisp.CMD_NO_OP();"), "{body}");
+    assert!(
+        !body.contains("panic") && !body.contains("set_fail_mode"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_narrow_signed_channel_read_is_zero_extended() {
+    // `Ref.typeDemo.ScalarI16Ch`, loaded with `i32.load16_u`, byte-swapped, and sent
+    // as a `u32` without sign extension: -1 must go out as 0x0000ffff. Found by
+    // `decompile_diff`, where `field as u32` sign-extended it.
+    let wat = r#"
+(module
+  (import "fprime_v1" "tlm" (func $tlm (param i64 i32 i32 i32 i32) (result i32)))
+  (import "fprime_v1" "serial_send" (func $send (param i32 i32 i32)))
+  (memory 1)
+  (func (export "main") (local $v i32)
+    (drop (call $tlm (i64.const 268455951) (i32.const 100) (i32.const 11) (i32.const 200) (i32.const 2)))
+    (local.set $v (i32.load16_u (i32.const 200)))
+    (local.set $v (i32.and
+      (i32.or (i32.shl (local.get $v) (i32.const 8)) (i32.shr_u (local.get $v) (i32.const 8)))
+      (i32.const 65535)))
+    (i32.store (i32.const 300)
+      (i32.or
+        (i32.or (i32.shl (local.get $v) (i32.const 24))
+                (i32.shl (i32.and (local.get $v) (i32.const 0xff00)) (i32.const 8)))
+        (i32.or (i32.and (i32.shr_u (local.get $v) (i32.const 8)) (i32.const 0xff00))
+                (i32.shr_u (local.get $v) (i32.const 24)))))
+    (call $send (i32.const 0) (i32.const 300) (i32.const 4))))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("as u16 as u32"), "{body}");
+}
+
+#[test]
+fn odd_names_still_make_identifiers() {
+    // An import whose name starts with a digit, and a negative serial port: both found by
+    // `decompile_fuzz` printing `3lm(…)` and `serial_in_-23`.
+    let wat = r#"
+(module
+  (import "fprime_v1" "3lm" (func $odd (param i32)))
+  (import "fprime_v1" "serial_recv" (func $recv (param i32 i32 i32 i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main")
+    (call $odd (i32.const 1))
+    (drop (call $recv (i32.const -23) (i32.const 16) (i32.const 4) (i32.const 32) (i32.const 0)))))
+"#;
+    let source = decompiled(wat, None).expect("decompiles");
+    assert!(source.contains("fn import0_3lm("), "{source}");
+    assert!(source.contains("serial_in_neg23"), "{source}");
+}
+
+#[test]
+fn a_main_that_is_an_import_is_refused() {
+    let wat = r#"(module (import "fprime_v1" "exit" (func $exit (param i32))) (export "main" (func $exit)))"#;
+    let err = decompiled(wat, None).expect_err("refused");
+    assert!(err.to_string().contains("is an import"), "{err}");
+}
+
+#[test]
+fn a_store_through_a_merged_stack_pointer_keeps_the_data_segments() {
+    // The pointer is one of two stack slots, chosen at run time. Storing through it may
+    // change either slot, but not the event's message in a data segment: found by
+    // `decompile_diff`, where the event was left raw and printed garbage.
+    let wat = r#"
+(module
+  (import "fprime_v1" "event" (func $event (param i32 i32 i32)))
+  (memory 1)
+  (global $sp (mut i32) (i32.const 1024))
+  (func (export "main") (local $p i32)
+    (if (i32.load (i32.const 70000))
+      (then (local.set $p (i32.sub (global.get $sp) (i32.const 16))))
+      (else (local.set $p (i32.sub (global.get $sp) (i32.const 8)))))
+    (i32.store (local.get $p) (i32.const 1))
+    (call $event (i32.const 5) (i32.const 300) (i32.const 2)))
+  (data (i32.const 300) "hi"))
+"#;
+    let body = main_body(wat, None);
+    assert!(
+        body.contains("message(EventSeverity::ActivityHigh, \"hi\");"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_command_merged_from_two_branches_is_sent_per_branch() {
+    // Each branch ends in a different const-encoded command; LLVM sends both with one
+    // `cmd` call on a merged pointer. Found by `decompile_diff`, where the call was left
+    // raw on the original's data addresses.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main") (local $p i32)
+    (if (i32.load (i32.const 70000))
+      (then (local.set $p (i32.const 16)))
+      (else (local.set $p (i32.const 32))))
+    (drop (call $cmd (local.get $p) (i32.const 8))))
+  (data (i32.const 16) "\00\00\0a\10\00\00\00\00")
+  (data (i32.const 32) "\00\00\0a\10\00\00\00\02"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("Ref.dpDemo.SelectColor(RED)"), "{body}");
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+    assert!(!body.contains("cmd("), "{body}");
+}
+
+#[test]
+fn a_command_chosen_by_select_is_sent_per_arm() {
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main")
+    (drop (call $cmd
+      (select (i32.const 16) (i32.const 32) (i32.load (i32.const 70000)))
+      (i32.const 8))))
+  (data (i32.const 16) "\00\00\0a\10\00\00\00\00")
+  (data (i32.const 32) "\00\00\0a\10\00\00\00\02"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("Ref.dpDemo.SelectColor(RED)"), "{body}");
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+    assert!(!body.contains("cmd("), "{body}");
+}
+
+#[test]
+fn a_merged_command_is_read_in_the_memory_of_its_own_path() {
+    // One branch reads a channel into the bytes the other branch's command lives in, so
+    // after the merge those bytes are unknown; on the path that sends it, they are not.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "tlm" (func $tlm (param i64 i32 i32 i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main") (local $p i32)
+    (if (i32.load (i32.const 70000))
+      (then (local.set $p (i32.const 16)))
+      (else
+        (drop (call $tlm (i64.const 16777216) (i32.const 100) (i32.const 11) (i32.const 16) (i32.const 4)))
+        (local.set $p (i32.const 32))))
+    (drop (call $cmd (local.get $p) (i32.const 8))))
+  (data (i32.const 16) "\00\00\0a\10\00\00\00\00")
+  (data (i32.const 32) "\00\00\0a\10\00\00\00\02"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("Ref.dpDemo.SelectColor(RED)"), "{body}");
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+    assert!(!body.contains("cmd("), "{body}");
+}
+
+#[test]
+fn a_command_whose_length_is_merged_is_sent_per_branch() {
+    // Both branches encode into the same scratch buffer, a different command each, and
+    // share one `cmd` call with a merged length.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main") (local $n i32)
+    (if (i32.load (i32.const 70000))
+      (then
+        (i32.store (i32.const 16) (i32.const 0x01))
+        (local.set $n (i32.const 4)))
+      (else
+        (i64.store (i32.const 16) (i64.const 0x0200_0000_100a_0000))
+        (local.set $n (i32.const 8))))
+    (drop (call $cmd (i32.const 16) (local.get $n)))))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("CdhCore.cmdDisp.CMD_NO_OP()"), "{body}");
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+    assert!(!body.contains("cmd("), "{body}");
+}
+
+#[test]
+fn a_merged_command_goes_back_into_its_branch() {
+    // One branch reads a channel and sends it on; the other sends a no-op; LLVM shares the
+    // `cmd` call. Found by `decompile_diff`: sent after the merge, the channel's binding
+    // was out of scope for Rust's initialisation check.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "tlm" (func $tlm (param i64 i32 i32 i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main") (local $n i32)
+    (if (i32.load (i32.const 70000))
+      (then
+        (drop (call $tlm (i64.const 268455948) (i32.const 100) (i32.const 11) (i32.const 200) (i32.const 4)))
+        (i32.store (i32.const 16) (i32.const 0x19500010))
+        (i32.store (i32.const 20) (i32.load (i32.const 200)))
+        (local.set $n (i32.const 8)))
+      (else
+        (i32.store (i32.const 16) (i32.const 0x01))
+        (local.set $n (i32.const 4))))
+    (drop (call $cmd (i32.const 16) (local.get $n)))))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(
+        body.contains(
+            "        let (scalar_u32_ch, _) = Ref.typeDemo.ScalarU32Ch();\n        \
+             Ref.typeDemo.SEND_ALIAS(scalar_u32_ch);\n"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("match"), "{body}");
+}
+
+#[test]
+fn commands_encoded_into_one_buffer_on_each_branch_go_back_into_them() {
+    // Same buffer, same length, a different command written into it on each branch, one
+    // `cmd` call after: no merge variable says which. Found by `decompile_diff`.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main")
+    (if (i32.load (i32.const 70000))
+      (then (i64.store (i32.const 16) (i64.const 0x0000_0000_100a_0000)))
+      (else (i64.store (i32.const 16) (i64.const 0x0200_0000_100a_0000))))
+    (drop (call $cmd (i32.const 16) (i32.const 8)))))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("Ref.dpDemo.SelectColor(RED)"), "{body}");
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+    assert!(!body.contains("cmd(") && !body.contains("match"), "{body}");
+}
+
+#[test]
+fn a_command_moved_back_into_its_branch_uses_that_branch_s_values() {
+    // LLVM merges the differing argument bytes into variables and writes them after the
+    // merge; moved back onto each branch, the command must use what that branch
+    // assigned. Found by `decompile_diff`, where `v1 & 255` stood in for an enum.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main") (local $color i32)
+    (if (i32.load (i32.const 70000))
+      (then (local.set $color (i32.const 0)))
+      (else (local.set $color (i32.const 2))))
+    (i32.store (i32.const 16) (i32.const 0x100a0000))
+    (i32.store8 (i32.const 23) (local.get $color))
+    (drop (call $cmd (i32.const 16) (i32.const 8)))))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("Ref.dpDemo.SelectColor(RED)"), "{body}");
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+}
+
+#[test]
+fn the_fail_mode_after_a_branch_that_changed_it_is_set_again() {
+    // One arm sends a command whose status the sequence tests (permissive); the other
+    // and what follows send checked commands. Found by `decompile_diff`: the checked
+    // command after the `if` ran permissive on one path.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "panic" (func $panic (param i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (if (i32.load (i32.const 70000))
+      (then
+        (if (call $cmd (i32.const 16) (i32.const 4)) (then (call $panic (i32.const 2)) (unreachable))))
+      (else
+        (if (call $cmd (i32.const 16) (i32.const 4)) (then (call $rsleep (i64.const 1))))))
+    (if (call $cmd (i32.const 16) (i32.const 4)) (then (call $panic (i32.const 2)) (unreachable))))
+  (data (i32.const 16) "\01\00\00\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    // The last command is checked, and on every path into it the mode says so.
+    let tail = &body[body
+        .rfind("CdhCore.cmdDisp.CMD_NO_OP();")
+        .expect("three sends")..];
+    let before = &body[..body.len() - tail.len()];
+    let last_switch = before.rfind("set_fail_mode(").expect("a switch before it");
+    assert!(
+        before[last_switch..].starts_with("set_fail_mode(FailMode::Checked)"),
+        "{body}"
+    );
+    assert!(!before[last_switch..].contains('}'), "{body}");
+}
+
+#[test]
+fn a_host_write_into_a_merged_stack_buffer_keeps_the_data_segments() {
+    // A receive into one of two stack buffers, chosen at run time, then a const-encoded
+    // command: found by `decompile_diff`, where the receive forgot all of memory and the
+    // command was left raw.
+    let wat = r#"
+(module
+  (import "fprime_v1" "serial_recv" (func $recv (param i32 i32 i32 i32 i32) (result i32)))
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (global $sp (mut i32) (i32.const 1024))
+  (func (export "main") (local $p i32)
+    (if (i32.load (i32.const 70000))
+      (then (local.set $p (i32.sub (global.get $sp) (i32.const 16))))
+      (else (local.set $p (i32.sub (global.get $sp) (i32.const 8)))))
+    (drop (call $recv (i32.const 0) (local.get $p) (i32.const 4) (i32.sub (global.get $sp) (i32.const 32)) (i32.const 0)))
+    (drop (call $cmd (i32.const 300) (i32.const 4))))
+  (data (i32.const 300) "\01\00\00\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("CdhCore.cmdDisp.CMD_NO_OP()"), "{body}");
+}
+
+#[test]
+fn a_host_write_into_a_selected_stack_buffer_keeps_the_data_segments() {
+    // As above, with the buffer chosen by `select`: found by `decompile_diff`.
+    let wat = r#"
+(module
+  (import "fprime_v1" "serial_recv" (func $recv (param i32 i32 i32 i32 i32) (result i32)))
+  (import "fprime_v1" "event" (func $event (param i32 i32 i32)))
+  (memory 1)
+  (global $sp (mut i32) (i32.const 1024))
+  (func (export "main")
+    (drop (call $recv (i32.const 0)
+      (select (i32.sub (global.get $sp) (i32.const 16)) (i32.sub (global.get $sp) (i32.const 8))
+              (i32.load (i32.const 70000)))
+      (i32.const 4) (i32.sub (global.get $sp) (i32.const 32)) (i32.const 0)))
+    (call $event (i32.const 5) (i32.const 300) (i32.const 2)))
+  (data (i32.const 300) "hi"))
+"#;
+    let body = main_body(wat, None);
+    assert!(
+        body.contains("message(EventSeverity::ActivityHigh, \"hi\");"),
+        "{body}"
+    );
+}
+
+#[test]
+fn nested_counted_loops_do_not_unroll_without_bound() {
+    // 40 × 40 × 40 iterations, each loop retried by the fixpoint: found as a timeout by
+    // `decompile_fuzz` (`--repro mutate:119`), since unrolling was bounded per loop only.
+    let wat = r#"
+(module
+  (memory 1)
+  (func (export "main") (local $i i32) (local $j i32) (local $k i32)
+    (loop $a
+      (local.set $j (i32.const 0))
+      (loop $b
+        (local.set $k (i32.const 0))
+        (loop $c
+          (i32.store8 (i32.add (i32.const 100) (local.get $k)) (local.get $j))
+          (local.set $k (i32.add (local.get $k) (i32.const 1)))
+          (br_if $c (i32.lt_u (local.get $k) (i32.const 40))))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br_if $b (i32.lt_u (local.get $j) (i32.const 40))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $a (i32.lt_u (local.get $i) (i32.const 40))))))
+"#;
+    let started = std::time::Instant::now();
+    decompiled(wat, None).expect("decompiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
 }

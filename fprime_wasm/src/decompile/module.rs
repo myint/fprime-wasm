@@ -288,6 +288,19 @@ pub fn read(bytes: &[u8]) -> Result<Module> {
         bail!("not a Wasm module: it does not start with the \\0asm header");
     }
 
+    // Everything below assumes a valid module: every local, label and function index in
+    // range, every operand on the stack. Sign extension is the one post-1.0 feature the
+    // reader also understands.
+    let features = wasmparser::WasmFeatures::WASM1
+        | wasmparser::WasmFeatures::SIGN_EXTENSION
+        | wasmparser::WasmFeatures::CUSTOM_PAGE_SIZES;
+    wasmparser::Validator::new_with_features(features)
+        .validate_all(bytes)
+        .context(
+            "not a valid WebAssembly 1.0 module (mutable globals, sign extension and custom \
+             page sizes allowed)",
+        )?;
+
     let mut module = Module::default();
     let mut types: Vec<FuncType> = Vec::new();
     let mut declared: Vec<u32> = Vec::new();

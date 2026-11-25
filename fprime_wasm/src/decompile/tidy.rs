@@ -310,8 +310,8 @@ enum Span {
 impl Span {
     fn of(place: &Place, bytes: u32) -> Span {
         match place {
-            Place::Abs(a) => Span::Abs(*a, a + bytes),
-            Place::Frame(f, o) => Span::Frame(*f, *o, o + bytes as i32),
+            Place::Abs(a) => Span::Abs(*a, a.saturating_add(bytes)),
+            Place::Frame(f, o) => Span::Frame(*f, *o, o.saturating_add(bytes as i32)),
             Place::Dyn(..) => Span::Any,
         }
     }
