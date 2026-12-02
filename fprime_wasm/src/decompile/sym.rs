@@ -372,7 +372,8 @@ fn low_bits(value: &Sym, depth: u32) -> Option<i64> {
         Sym::I32(c) => Some(i64::from(*c) & m),
         Sym::Bin(Ty::I32, op @ (Add | Sub | Mul | And | Or | Xor | Shl), x, y) => {
             if *op == Shl {
-                let shift = y.as_i64()?;
+                // Wasm takes an `i32` shift count mod 32.
+                let shift = y.as_i64()? & 31;
                 return Some((low_bits(x, depth + 1)? << shift) & m);
             }
             if *op == And {
@@ -947,6 +948,16 @@ mod tests {
         let sp = Rc::new(Sym::Sp(0, -100));
         let neg = bin(Ty::I32, BinOp::Sub, i32c(0), sp);
         assert_eq!(bin(Ty::I32, BinOp::And, neg, i32c(3)), i32c(0));
+    }
+
+    #[test]
+    fn a_shift_count_is_taken_mod_32_for_the_low_bits() {
+        // `sp << 33` is `sp << 1`, as Wasm has it: found by `decompile_fuzz`, where a
+        // count of 64 or more overflowed the shift itself.
+        let sp = Rc::new(Sym::Sp(0, -100));
+        // `sp << 33`: the low four bits of `-100 << 1` are 8; unmasked they would be 0.
+        let shifted = Rc::new(Sym::Bin(Ty::I32, BinOp::Shl, sp, i32c(33)));
+        assert_eq!(bin(Ty::I32, BinOp::And, shifted, i32c(15)), i32c(-200 & 15));
     }
 
     #[test]

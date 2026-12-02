@@ -757,8 +757,8 @@ impl<'f, 'a> Func<'f, 'a> {
         // Frame extents from the places themselves.
         tidy::walk(body, &mut |stmt| {
             let (f, lo, hi) = match stmt {
-                Stmt::Load(_, Place::Frame(f, o), k) => (*f, *o, *o + k.bytes as i32),
-                Stmt::Store(Place::Frame(f, o), _, n, _) => (*f, *o, *o + *n as i32),
+                Stmt::Load(_, Place::Frame(f, o), k) => (*f, *o, o.saturating_add(k.bytes as i32)),
+                Stmt::Store(Place::Frame(f, o), _, n, _) => (*f, *o, o.saturating_add(*n as i32)),
                 _ => return,
             };
             let e = frames.entry(f).or_insert((lo, hi));
@@ -1004,7 +1004,10 @@ impl<'f, 'a> Func<'f, 'a> {
             self.line(&line);
         }
         for (f_id, (lo, hi)) in self.frames.clone() {
-            let line = format!("let mut __frame{f_id} = [0u8; {}];", (hi - lo).max(1));
+            let line = format!(
+                "let mut __frame{f_id} = [0u8; {}];",
+                (i64::from(hi) - i64::from(lo)).max(1)
+            );
             self.line(&line);
         }
 
@@ -1414,7 +1417,10 @@ impl<'f, 'a> Func<'f, 'a> {
             Place::Abs(a) => format!("{a}"),
             Place::Frame(f, o) => {
                 let lo = self.frames.get(f).map_or(*o, |e| e.0);
-                format!("__frame{f}.as_mut_ptr() as usize + {}", o - lo)
+                format!(
+                    "__frame{f}.as_mut_ptr() as usize + {}",
+                    i64::from(*o) - i64::from(lo)
+                )
             }
             Place::Dyn(p, off) => {
                 let r = self.expr(p, Some(&Rt::Int(IntegerKind::U32)));
@@ -1855,7 +1861,10 @@ impl<'f, 'a> Func<'f, 'a> {
             Sym::Sp(f, o) => {
                 let lo = self.frames.get(f).map_or(*o, |e| e.0);
                 R::new(
-                    format!("__frame{f}.as_mut_ptr() as i32 + {}", o - lo),
+                    format!(
+                        "__frame{f}.as_mut_ptr() as i32 + {}",
+                        i64::from(*o) - i64::from(lo)
+                    ),
                     Rt::Int(IntegerKind::I32),
                     ADD,
                 )
@@ -1929,8 +1938,21 @@ impl<'f, 'a> Func<'f, 'a> {
                 let cond = self.cond(c);
                 let a = self.expr(a, Some(&rt));
                 let b = self.expr(b, Some(&rt));
+                // First in a block, `unsafe { x } as i64` is a statement and then a
+                // stray `as`: an arm that starts with a block and goes on is
+                // parenthesised.
+                let arm = |r: &R| {
+                    let block = ["unsafe {", "{", "if ", "match ", "loop "]
+                        .iter()
+                        .any(|p| r.text.starts_with(p));
+                    if block && r.prec < ATOM {
+                        format!("({})", r.text)
+                    } else {
+                        r.text.clone()
+                    }
+                };
                 R::new(
-                    format!("if {cond} {{ {} }} else {{ {} }}", a.text, b.text),
+                    format!("if {cond} {{ {} }} else {{ {} }}", arm(&a), arm(&b)),
                     rt,
                     LOWEST,
                 )
@@ -2392,8 +2414,10 @@ impl<'f, 'a> Func<'f, 'a> {
             };
             let l = self.expr(a, Some(&Rt::Bool));
             let r = self.expr(b, Some(&Rt::Bool));
+            // Comparisons do not chain in Rust: `a == b != c` does not parse.
+            let left = if op == Xor { prec + 1 } else { prec };
             return R::new(
-                format!("{} {text} {}", l.at(prec), r.at(prec + 1)),
+                format!("{} {text} {}", l.at(left), r.at(prec + 1)),
                 Rt::Bool,
                 prec,
             );

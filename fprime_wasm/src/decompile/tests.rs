@@ -996,3 +996,136 @@ fn returning_from_a_loop_that_ends_the_function_is_a_while() {
     );
     assert!(!body.contains("return"), "{body}");
 }
+
+#[test]
+fn an_event_merged_from_two_branches_is_emitted_per_branch() {
+    // Each branch ends in its own `message`; LLVM merges them into one call on a merged
+    // pointer. Found by `decompile_diff`: the merged pointer was the original's data
+    // address, which the recompiled module lays out elsewhere.
+    let wat = r#"
+(module
+  (import "fprime_v1" "event" (func $event (param i32 i32 i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $p i32)
+    (if (i32.load (i32.const 70000))
+      (then (call $rsleep (i64.const 1)) (local.set $p (i32.const 300)))
+      (else (call $rsleep (i64.const 2)) (local.set $p (i32.const 310))))
+    (call $event (i32.const 7) (local.get $p) (i32.const 3)))
+  (data (i32.const 300) "vue")
+  (data (i32.const 310) "rnh"))
+"#;
+    let body = main_body(wat, None);
+    assert!(
+        body.contains("message(EventSeverity::Diagnostic, \"vue\");"),
+        "{body}"
+    );
+    assert!(
+        body.contains("message(EventSeverity::Diagnostic, \"rnh\");"),
+        "{body}"
+    );
+    assert!(!body.contains("event("), "{body}");
+}
+
+#[test]
+fn an_inequality_of_two_comparisons_parenthesises_both() {
+    // `(a == 0) != (b == 0)`: comparisons do not chain in Rust. Found by
+    // `decompile_fuzz`, where the left one was left bare.
+    let wat = r#"
+(module
+  (import "fprime_v1" "exit" (func $exit (param i32)))
+  (memory 1)
+  (func (export "main")
+    (call $exit
+      (i32.xor
+        (i32.eqz (i32.load (i32.const 70000)))
+        (i32.eqz (i32.load (i32.const 70004)))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(body.contains("(t0 == 0) != (t1 == 0)"), "{body}");
+}
+
+#[test]
+fn a_host_buffer_past_the_cap_is_not_followed_byte_by_byte() {
+    // A quarter-gigabyte command on a pointer chosen by `select`, in a memory that holds
+    // it: decoding it a byte at a time per arm did not finish under the fuzzer.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 4096)
+  (func (export "main")
+    (drop (call $cmd (select (i32.const 300) (i32.const 310) (i32.load (i32.const -4))) (i32.const 0x10000000)))))
+"#;
+    let body = main_body(wat, None);
+    assert!(body.contains("cmd("), "{body}");
+}
+
+#[test]
+fn a_merged_event_is_not_moved_past_memory_forgotten_since() {
+    // Each branch stores its own byte at 300, then a store the decompiler cannot follow
+    // may overwrite it before the event reads it: what a branch stored is not the message.
+    let wat = r#"
+(module
+  (import "fprime_v1" "event" (func $event (param i32 i32 i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (if (i32.load (i32.const 70000))
+      (then (call $rsleep (i64.const 1)) (i32.store8 (i32.const 300) (i32.const 0x61)))
+      (else (call $rsleep (i64.const 2)) (i32.store8 (i32.const 300) (i32.const 0x62))))
+    (i32.store8 (i32.load (i32.const 70008)) (i32.const 0x7a))
+    (call $event (i32.const 7) (i32.const 300) (i32.const 1))))
+"#;
+    let body = main_body(wat, None);
+    assert!(!body.contains("\"a\""), "{body}");
+    assert!(!body.contains("\"b\""), "{body}");
+}
+
+#[test]
+fn an_event_merged_with_its_severity_is_emitted_per_branch() {
+    let wat = r#"
+(module
+  (import "fprime_v1" "event" (func $event (param i32 i32 i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $p i32) (local $s i32)
+    (if (i32.load (i32.const 70000))
+      (then (call $rsleep (i64.const 1)) (local.set $s (i32.const 7)) (local.set $p (i32.const 300)))
+      (else (call $rsleep (i64.const 2)) (local.set $s (i32.const 3)) (local.set $p (i32.const 310))))
+    (call $event (local.get $s) (local.get $p) (i32.const 3)))
+  (data (i32.const 300) "vue")
+  (data (i32.const 310) "rnh"))
+"#;
+    let body = main_body(wat, None);
+    assert!(
+        body.contains("message(EventSeverity::Diagnostic, \"vue\");"),
+        "{body}"
+    );
+    assert!(
+        body.contains("message(EventSeverity::WarningLow, \"rnh\");"),
+        "{body}"
+    );
+    assert!(!body.contains("event("), "{body}");
+}
+
+#[test]
+fn a_select_arm_that_starts_with_a_block_is_parenthesised() {
+    // `if c { 0 } else { unsafe { GLOBAL_0 } as i64 }` does not parse: first in a block,
+    // `unsafe { .. }` is a statement. Found by `decompile_fuzz`; the recursive call is
+    // what leaves the global unknown.
+    let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (global $g (mut f64) (f64.const 1))
+  (memory 1)
+  (func $main (export "main")
+    (call $main)
+    (call $rsleep
+      (select
+        (i64.const 0)
+        (i64.trunc_f64_s (global.get $g))
+        (i32.load8_s (i32.const 70000))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(body.contains("{ (unsafe { GLOBAL_0 }"), "{body}");
+}

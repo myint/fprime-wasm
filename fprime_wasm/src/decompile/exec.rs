@@ -35,6 +35,12 @@ const UNROLL_FUEL: usize = 8192;
 /// a call gets stack slots of its own, can overrun the 512-byte guest stack a sequence
 /// links with. What unrolling is for is the library's copy loops, which call nothing.
 const MAX_UNROLL_CALLS: usize = 0;
+/// Bytes of one host buffer followed byte by byte, written or read. A real one (a
+/// command, a channel's value, a serial message) is far smaller; a module may still pass
+/// any length up to its memory, and following hundreds of megabytes per call, in memory
+/// that is cloned at every branch, does not finish. Past this, a write is memory no
+/// longer known and a read is not followed.
+const MAX_HOST_WRITE: u32 = 1 << 12;
 
 /// How a function that never returns ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +162,9 @@ struct Merge {
     id: usize,
     /// Host calls made before it.
     calls: usize,
+    /// [`Memory::forgets`] just after it: if that has moved, something since may have
+    /// overwritten what a path's memory says.
+    forgets: u64,
     paths: Vec<(EdgeId, Rc<Memory>)>,
 }
 
@@ -1079,9 +1088,13 @@ impl<'m> Exec<'m> {
                 .iter()
                 .map(|(s, _)| Rc::new(s.mem.clone()))
                 .collect();
+            for (s, _) in &incoming[1..] {
+                merged.mem = merged.mem.merge(&s.mem);
+            }
             self.ctx.last_merge = Some(Merge {
                 id: self.ctx.next_merge,
                 calls: self.ctx.calls.len(),
+                forgets: merged.mem.forgets,
                 paths: incoming
                     .iter()
                     .zip(&memories)
@@ -1096,9 +1109,6 @@ impl<'m> Exec<'m> {
             for i in 0..merged.globals.len() {
                 let values: Vec<S> = incoming.iter().map(|(s, _)| s.globals[i].clone()).collect();
                 merged.globals[i] = self.phi(&values, &incoming);
-            }
-            for (s, _) in &incoming[1..] {
-                merged.mem = merged.mem.merge(&s.mem);
             }
         }
 
@@ -1617,12 +1627,14 @@ impl<'m> Exec<'m> {
 
     /// The host wrote `size` bytes of buffer `buf` at `pointer`.
     fn host_wrote(&mut self, st: &mut State, pointer: &S, size: &S, buf: BufId) {
-        match (Addr::of(pointer, 0), self.span(size)) {
+        match (Addr::of(pointer, 0), self.host_span(size)) {
             (Some(addr), Some(n)) => {
                 for i in 0..n {
                     st.mem.set(addr.add(i), Byte::Host(buf, i));
                 }
             }
+            // Wider than any frame: it may reach anything.
+            _ if self.span(size).is_some() && self.host_span(size).is_none() => st.mem.wipe(),
             // Into a buffer chosen at run time: one frame's, if that is all it can be.
             _ => match self.frame_of(pointer, 0) {
                 Some(f) => st.mem.forget_frame(f),
@@ -1633,21 +1645,27 @@ impl<'m> Exec<'m> {
 
     fn bytes_at(&self, st: &State, pointer: &S, len: &S) -> Option<Vec<Byte>> {
         let addr = Addr::of(pointer, 0)?;
-        let len = self.span(len)?;
+        // Longer than any buffer a sequence sends: not followed, as with a length known
+        // only at run time.
+        let len = self.host_span(len)?;
         Some(st.mem.range(addr, len))
     }
 
-    /// A command chosen by the path taken. LLVM merges the tails of branches that each
-    /// end in a command into one call: on a merged pointer (each branch's command in its
-    /// own data), a merged length (each branch encoding into the same scratch buffer), or
-    /// a `select` of two pointers. Each path's command is decoded in that path's memory and
-    /// sent in an arm of a `match` on a merge variable (or an `if` on the `select`).
-    fn command_per_path(
+    /// A command (or an event: whatever `lift` reads from a buffer) chosen by the path
+    /// taken. LLVM merges the tails of branches that each end in a command into one call:
+    /// on a merged pointer (each branch's command in its own data), a merged length (each
+    /// branch encoding into the same scratch buffer), or a `select` of two pointers. Each
+    /// path's command is decoded in that path's memory and sent in an arm of a `match` on a
+    /// merge variable (or an `if` on the `select`). The status is a merge variable of its
+    /// own, which nothing reads for an event.
+    fn per_path(
         &mut self,
         pointer: &S,
         len: &S,
         st: &State,
         out: &mut Vec<Stmt>,
+        extra: &[&S],
+        lift: &dyn Fn(&mut Self, &[Byte], &[i64]) -> Option<HostKind>,
     ) -> Option<S> {
         let status = |exec: &mut Self, kinds: Vec<HostKind>, var: VarId| -> Vec<Vec<Stmt>> {
             let mut ids = Vec::new();
@@ -1666,10 +1684,17 @@ impl<'m> Exec<'m> {
         };
 
         if let Sym::Select(c, a, b) = &**pointer {
-            let len = self.span(len)?;
+            let len = self.host_span(len)?;
+            let values = extra
+                .iter()
+                .map(|s| s.as_i64())
+                .collect::<Option<Vec<i64>>>()?;
             let kinds = [a, b]
                 .iter()
-                .map(|p| self.command(&st.mem.range(Addr::Abs(p.as_i64()? as u32), len)))
+                .map(|p| {
+                    let bytes = st.mem.range(Addr::Abs(p.as_i64()? as u32), len);
+                    lift(self, &bytes, &values)
+                })
                 .collect::<Option<Vec<HostKind>>>()?;
             let var = self.var(Ty::I32, VarKind::Phi);
             let mut bodies = status(self, kinds, var);
@@ -1684,7 +1709,11 @@ impl<'m> Exec<'m> {
             Sym::Var(v, _) => self.ctx.phi_values.get(v).map(|p| (s.clone(), p.clone())),
             _ => None,
         };
-        let merged: Vec<(S, Phi)> = [pointer, len].into_iter().filter_map(phi).collect();
+        let merged: Vec<(S, Phi)> = [pointer, len]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .filter_map(phi)
+            .collect();
         if merged.windows(2).any(|w| w[0].1.merge != w[1].1.merge) {
             return None;
         }
@@ -1698,7 +1727,11 @@ impl<'m> Exec<'m> {
         let decode =
             |exec: &mut Self, merge: usize, edge: EdgeId, on_path: &Memory| -> Option<HostKind> {
                 let address = value_on(pointer, edge)? as u32;
-                let length = exec.span(&sym::i64c(value_on(len, edge)?))?;
+                let length = exec.host_span(&sym::i64c(value_on(len, edge)?))?;
+                let values = extra
+                    .iter()
+                    .map(|s| value_on(s, edge))
+                    .collect::<Option<Vec<i64>>>()?;
                 // On a path, a merge variable is what that path assigned it.
                 let assigned: Vec<(Sym, S)> = exec
                     .ctx
@@ -1729,13 +1762,14 @@ impl<'m> Exec<'m> {
                         known => on_this_path(known),
                     })
                     .collect();
-                exec.command(&bytes)
+                lift(exec, &bytes, &values)
             };
 
         // Just after a merge, with nothing sent since: each path's command goes back to the
         // end of that path, as the source had it, where its arguments are all in scope.
         if let Some(last) = self.ctx.last_merge.clone()
             && last.calls == self.ctx.calls.len()
+            && last.forgets == st.mem.forgets
             && merged.iter().all(|(_, p)| p.merge == last.id)
         {
             let kinds = last
@@ -1784,6 +1818,12 @@ impl<'m> Exec<'m> {
         (len <= self.module.memory_bytes).then_some(len as u32)
     }
 
+    /// [`Self::span`] of a host buffer to follow byte by byte: not past
+    /// [`MAX_HOST_WRITE`].
+    fn host_span(&self, len: &S) -> Option<u32> {
+        self.span(len).filter(|n| *n <= MAX_HOST_WRITE)
+    }
+
     fn host(
         &mut self,
         import: u32,
@@ -1800,7 +1840,9 @@ impl<'m> Exec<'m> {
                 if let Some(kind) = kind {
                     let id = self.new_call(kind, out);
                     st.stack.push(Rc::new(Sym::Status(id)));
-                } else if let Some(status) = self.command_per_path(pointer, len, st, out) {
+                } else if let Some(status) =
+                    self.per_path(pointer, len, st, out, &[], &|exec, b, _| exec.command(b))
+                {
                     st.stack.push(status);
                 } else if let Some(kind) = bytes.as_ref().and_then(|b| self.raw_command(b)) {
                     let id = self.new_call(kind, out);
@@ -1877,7 +1919,8 @@ impl<'m> Exec<'m> {
                 self.host_wrote(st, pointer, size, buf);
             }
             ("event", [severity, pointer, len]) => {
-                let message = self.bytes_at(st, pointer, len).and_then(|bytes| {
+                // A message is constant text: its bytes all known, and UTF-8.
+                let lift = |severity: i64, bytes: &[Byte]| {
                     let known: Option<Vec<u8>> = bytes
                         .iter()
                         .map(|b| match b {
@@ -1885,18 +1928,24 @@ impl<'m> Exec<'m> {
                             _ => None,
                         })
                         .collect();
-                    String::from_utf8(known?).ok()
+                    Some(HostKind::Event {
+                        severity: severity as i32,
+                        message: String::from_utf8(known?).ok()?,
+                    })
+                };
+                let single = severity.as_i64().and_then(|s| {
+                    self.bytes_at(st, pointer, len)
+                        .and_then(|bytes| lift(s, &bytes))
                 });
-                match (severity.as_i64(), message) {
-                    (Some(severity), Some(message)) => {
-                        self.new_call(
-                            HostKind::Event {
-                                severity: severity as i32,
-                                message,
-                            },
-                            out,
-                        );
+                match single {
+                    Some(kind) => {
+                        self.new_call(kind, out);
                     }
+                    // Merged from branches that each emitted their own message, at a
+                    // severity of their own or not.
+                    None if self
+                        .per_path(pointer, len, st, out, &[severity], &|_, b, v| lift(v[0], b))
+                        .is_some() => {}
                     _ => {
                         self.warn(
                             "an event whose message is formatted at run time was left as a \

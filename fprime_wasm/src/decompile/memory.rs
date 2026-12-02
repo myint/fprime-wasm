@@ -59,6 +59,9 @@ pub struct Memory {
     /// Where nothing has been written, absolute memory still holds the image — until
     /// something the decompiler cannot follow might have written anywhere.
     image: Option<Rc<Image>>,
+    /// How often something was forgotten: a byte set unknown, a frame or everything
+    /// wiped. What was known before a change in it may no longer hold.
+    pub forgets: u64,
 }
 
 impl Memory {
@@ -66,6 +69,7 @@ impl Memory {
         Memory {
             bytes: BTreeMap::new(),
             image,
+            forgets: 0,
         }
     }
 
@@ -86,6 +90,9 @@ impl Memory {
     }
 
     pub fn set(&mut self, addr: Addr, byte: Byte) {
+        if byte == Byte::Unknown {
+            self.forgets += 1;
+        }
         self.bytes.insert(addr, byte);
     }
 
@@ -95,12 +102,14 @@ impl Memory {
 
     /// Forget everything: something wrote memory the decompiler cannot see.
     pub fn wipe(&mut self) {
+        self.forgets += 1;
         self.bytes.clear();
         self.image = None;
     }
 
     /// Forget one frame: something wrote it at an offset the decompiler cannot follow.
     pub fn forget_frame(&mut self, frame: u32) {
+        self.forgets += 1;
         self.bytes
             .retain(|addr, _| !matches!(addr, Addr::Frame(f, _) if *f == frame));
     }
@@ -136,6 +145,7 @@ impl Memory {
         let mut merged = Memory {
             bytes: BTreeMap::new(),
             image,
+            forgets: 0,
         };
         let keys: Vec<Addr> = self
             .bytes
@@ -157,6 +167,7 @@ impl Memory {
         for addr in addrs {
             if *addr == Addr::Abs(u32::MAX) {
                 // Keep what was written explicitly, forget the image beneath it.
+                self.forgets += 1;
                 self.image = None;
             } else {
                 self.set(*addr, Byte::Unknown);
