@@ -30,8 +30,7 @@ pub fn main() {
     });
     let (events_dropped, _) = CdhCore.events.EventsDropped();
     if events_dropped > 2 {
-        let parameter1 = Ref.recvBuffComp.parameter1();
-        if parameter1 != 0 {
+        if Ref.recvBuffComp.parameter1() != 0 {
             CdhCore.cmdDisp.CMD_NO_OP_STRING("dropped");
         }
     }

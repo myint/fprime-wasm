@@ -31,14 +31,13 @@ pub fn main() {
         received[15],
         received[16],
         received[17],
-        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1 >> 24
-            & 255) as u8,
-        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1 >> 16
-            & 255) as u8,
-        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1 >> 8
-            & 255) as u8,
-        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1 & 255)
+        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1 >> 24)
             as u8,
+        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1 >> 16)
+            as u8,
+        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1 >> 8)
+            as u8,
+        (u32::from_be_bytes([received[18], received[19], received[20], received[21]]) + 1) as u8,
         received[22],
         received[23],
         received[24],

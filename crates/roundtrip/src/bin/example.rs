@@ -14,8 +14,7 @@ pub fn main() {
     CdhCore.cmdDisp.CMD_NO_OP_STRING("STRINGS");
     CdhCore.events.SET_EVENT_FILTER(ACTIVITY_HI, DISABLED);
     CdhCore.health.HLTH_PING_ENABLE("asd", ENABLED);
-    let (events_dropped, _) = CdhCore.events.EventsDropped();
-    if events_dropped > 2 {
+    if CdhCore.events.EventsDropped().0 > 2 {
         CdhCore.cmdDisp.CMD_NO_OP_STRING("DROPPED 2");
     }
     Ref.dpDemo.Dp(IMMEDIATE, 0, PROC_TYPE_NONE);

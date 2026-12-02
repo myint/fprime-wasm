@@ -9,8 +9,7 @@ use roundtrip::*;
 
 #[fprime_main]
 pub fn main() {
-    let (scalar_struct_ch, _) = Ref.typeDemo.ScalarStructCh();
-    if scalar_struct_ch.u32 == 0 {
+    if Ref.typeDemo.ScalarStructCh().0.u32 == 0 {
         return;
     }
     CdhCore.cmdDisp.CMD_NO_OP();

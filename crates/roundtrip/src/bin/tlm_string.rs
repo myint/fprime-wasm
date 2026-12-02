@@ -9,8 +9,7 @@ use roundtrip::*;
 
 #[fprime_main]
 pub fn main() {
-    let (name_ch, _) = Ref.typeDemo.NameCh();
-    if !name_ch.is_empty() {
+    if !Ref.typeDemo.NameCh().0.is_empty() {
         CdhCore.cmdDisp.CMD_NO_OP();
     }
 }

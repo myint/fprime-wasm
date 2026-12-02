@@ -12,11 +12,9 @@ pub fn main() {
     set_fail_mode(FailMode::Permissive);
     'b3: {
         for _ in 0..5 {
-            let response = CdhCore.cmdDisp.CMD_NO_OP();
-            if response == CmdResponse::Ok {
+            if CdhCore.cmdDisp.CMD_NO_OP() == CmdResponse::Ok {
                 for _ in 0..10 {
-                    let (events_dropped, _) = CdhCore.events.EventsDropped();
-                    if events_dropped < 6 {
+                    if CdhCore.events.EventsDropped().0 < 6 {
                         break 'b3;
                     }
                     CdhCore.cmdDisp.CMD_NO_OP_STRING("WAIT");

@@ -33,6 +33,11 @@ pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
     for _ in 0..8 {
         let before = format!("{body:?}");
         simplify(body);
+        // Returning from inside a loop that ends the function is leaving the loop.
+        if let Some(Stmt::Loop(l, looped)) = body.last_mut() {
+            let l = *l;
+            returns_to_breaks(looped, l);
+        }
         dead_stores(body, calls, memory);
         dead_vars(body, calls);
         if format!("{body:?}") == before {
@@ -57,6 +62,20 @@ fn finish_loops(stmts: &mut [Stmt]) {
         }
         for child in stmt.children_mut() {
             finish_loops(child);
+        }
+    }
+}
+
+/// Every `return;` in `stmts` as `break 'to`.
+fn returns_to_breaks(stmts: &mut [Stmt], to: LabelId) {
+    for stmt in stmts {
+        if let Stmt::Return(values) = stmt
+            && values.is_empty()
+        {
+            *stmt = Stmt::Break(to);
+        }
+        for child in stmt.children_mut() {
+            returns_to_breaks(child, to);
         }
     }
 }
@@ -88,14 +107,14 @@ fn var_refs(body: &[Stmt], calls: &[HostCall]) -> HashMap<VarId, usize> {
 
 /// Something a statement binds and others read: a variable, or what a host call returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Bound {
+pub enum Bound {
     Var(VarId),
     Status(CallId),
     Buf(BufId),
 }
 
 /// How often each binding is read, or (a variable) assigned.
-fn refs(stmts: &[Stmt], calls: &[HostCall]) -> HashMap<Bound, usize> {
+pub fn refs(stmts: &[Stmt], calls: &[HostCall]) -> HashMap<Bound, usize> {
     let mut refs: HashMap<Bound, usize> = HashMap::new();
     walk(stmts, &mut |stmt| {
         if let Stmt::Assign(v, _) = stmt {

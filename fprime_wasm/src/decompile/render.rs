@@ -514,6 +514,9 @@ struct Func<'f, 'a> {
     named: HashSet<LabelId>,
     /// The loops and labeled blocks around the statement being printed, innermost last.
     enclosing: Vec<LabelId>,
+    /// Host calls written into the condition of the `if` right after them, as the
+    /// source would: `if CMD() == CmdResponse::Ok`, not a `let` then the `if`.
+    inlined: HashSet<CallId>,
     /// Bindings used outside the block that computes them: declared earlier, in the
     /// innermost block enclosing every use, and assigned where they were computed.
     hoisted: HashSet<Binding>,
@@ -542,6 +545,7 @@ impl<'f, 'a> Func<'f, 'a> {
             loops: HashSet::new(),
             named: HashSet::new(),
             enclosing: Vec::new(),
+            inlined: HashSet::new(),
             hoisted: HashSet::new(),
             decls: HashMap::new(),
             reassigned: HashSet::new(),
@@ -777,6 +781,11 @@ impl<'f, 'a> Func<'f, 'a> {
         named_labels(body, &mut Vec::new(), &mut named);
         self.named = named;
 
+        let refs = tidy::refs(body, calls);
+        let mut inlined = HashSet::new();
+        inline_sites(body, calls, bufs, &refs, &mut inlined);
+        self.inlined = inlined;
+
         // A `for` counter is `i`, `j`, `k` by how deep it is nested, as a person would
         // name it: loops side by side both count with `i`.
         fn counter_names(stmts: &[Stmt], depth: usize, out: &mut Vec<(VarId, &'static str)>) {
@@ -822,6 +831,15 @@ impl<'f, 'a> Func<'f, 'a> {
         });
         for binding in order {
             if self.names.contains_key(&binding) {
+                continue;
+            }
+            // An inlined call's results are the call itself, named when printed.
+            let call = match binding {
+                Binding::Status(c) => Some(c),
+                Binding::Buf(b) => Some(bufs[b].call),
+                Binding::Var(_) => None,
+            };
+            if call.is_some_and(|c| self.inlined.contains(&c)) {
                 continue;
             }
             let base = match binding {
@@ -1026,8 +1044,53 @@ impl<'f, 'a> Func<'f, 'a> {
 
     fn block(&mut self, stmts: &[Stmt], mode: &mut Mode) {
         self.declare_hoisted(stmts);
+        self.stmts(stmts, mode);
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt], mode: &mut Mode) {
         for stmt in stmts {
-            self.stmt(stmt, mode);
+            match stmt {
+                Stmt::Host(c) if self.inlined.contains(c) => {
+                    self.switch_mode(*c, mode);
+                    self.inline(*c);
+                }
+                _ => self.stmt(stmt, mode),
+            }
+        }
+    }
+
+    /// Name an inlined call's results after the call, for the `if` that reads them.
+    fn inline(&mut self, c: CallId) {
+        match &self.calls()[c].kind {
+            HostKind::Command { path, args } => {
+                let args: Vec<String> = args.iter().map(|a| self.arg(a, false)).collect();
+                let text = format!("{path}({})", args.join(", "));
+                self.names.insert(Binding::Status(c), text);
+            }
+            HostKind::Telemetry { path, value, .. } => {
+                let text = format!("{path}().0");
+                self.names.insert(Binding::Buf(*value), text);
+            }
+            HostKind::Parameter { path, value } => {
+                let text = format!("{path}()");
+                self.names.insert(Binding::Buf(*value), text);
+            }
+            _ => unreachable!("only these are inlined"),
+        }
+    }
+
+    /// `set_fail_mode` before command `c`, if it runs in a mode other than `mode`.
+    fn switch_mode(&mut self, c: CallId, mode: &mut Mode) {
+        if let Some(want) = self.modes.get(&c).copied()
+            && want != *mode
+        {
+            let line = match want {
+                Mode::Checked => "set_fail_mode(FailMode::Checked);",
+                Mode::Permissive => "set_fail_mode(FailMode::Permissive);",
+                Mode::Unknown => unreachable!("a command's own mode is known"),
+            };
+            self.line(line);
+            *mode = want;
         }
     }
 
@@ -1189,6 +1252,43 @@ impl<'f, 'a> Func<'f, 'a> {
                 self.line("}");
             }
             Stmt::Loop(l, body) => {
+                // `loop { if c { break } rest }` is `while !c { rest }`, with the call the
+                // test reads written into it. Not where that call needs `set_fail_mode`:
+                // that cannot go in the condition.
+                let exit = |s: &Stmt| match s {
+                    Stmt::If(c, t, e)
+                        if e.is_empty() && matches!(t.as_slice(), [Stmt::Break(x)] if x == l) =>
+                    {
+                        Some(c.clone())
+                    }
+                    _ => None,
+                };
+                let head = match body.as_slice() {
+                    [Stmt::Host(call), test, ..]
+                        if self.inlined.contains(call)
+                            && self.modes.get(call).is_none_or(|m| m == mode) =>
+                    {
+                        exit(test).map(|c| (Some(*call), c, 2))
+                    }
+                    [test, ..] => exit(test).map(|c| (None, c, 1)),
+                    _ => None,
+                };
+                if let Some((call, test, n)) = head {
+                    if let Some(call) = call {
+                        self.inline(call);
+                    }
+                    let cond = self.cond(&super::sym::eqz(test));
+                    let open = format!("{}while {cond} {{", self.loop_label(*l));
+                    self.enclosing.push(*l);
+                    self.line(&open);
+                    self.depth += 1;
+                    self.declare_hoisted(body);
+                    self.stmts(&body[n..], mode);
+                    self.depth -= 1;
+                    self.enclosing.pop();
+                    self.line("}");
+                    return;
+                }
                 let open = format!("{}loop {{", self.loop_label(*l));
                 self.enclosing.push(*l);
                 self.nested(&open, body, mode);
@@ -1348,34 +1448,14 @@ impl<'f, 'a> Func<'f, 'a> {
 
         match &call.kind {
             HostKind::Command { path, args } => {
-                if let Some(want) = self.modes.get(&c).copied()
-                    && want != *mode
-                {
-                    let line = match want {
-                        Mode::Checked => "set_fail_mode(FailMode::Checked);",
-                        Mode::Permissive => "set_fail_mode(FailMode::Permissive);",
-                        Mode::Unknown => unreachable!("a command's own mode is known"),
-                    };
-                    self.line(line);
-                    *mode = want;
-                }
+                self.switch_mode(c, mode);
                 let args: Vec<String> = args.iter().map(|a| self.arg(a, false)).collect();
                 let text = format!("{path}({})", args.join(", "));
                 let line = bind(text, status);
                 self.line(&line);
             }
             HostKind::RawCommand(bytes) => {
-                if let Some(want) = self.modes.get(&c).copied()
-                    && want != *mode
-                {
-                    let line = match want {
-                        Mode::Checked => "set_fail_mode(FailMode::Checked);",
-                        Mode::Permissive => "set_fail_mode(FailMode::Permissive);",
-                        Mode::Unknown => unreachable!("a command's own mode is known"),
-                    };
-                    self.line(line);
-                    *mode = want;
-                }
+                self.switch_mode(c, mode);
                 let bytes: Vec<String> = bytes
                     .iter()
                     .map(|b| self.expr(b, Some(&Rt::Int(IntegerKind::U8))).text)
@@ -1553,6 +1633,17 @@ impl<'f, 'a> Func<'f, 'a> {
     }
 
     fn expr(&mut self, s: &S, want: Option<&Rt>) -> R {
+        // `(x & 255) as u8` is `x as u8`: the cast drops what the mask does.
+        if let Some(Rt::Int(k)) = want
+            && let Sym::Bin(ty, BinOp::And, x, m) = &**s
+            && ty.is_int()
+            && let bits = layout::int_bytes(*k) * 8
+            && bits < ty.bytes() * 8
+            && let low = (1i64 << bits) - 1
+            && m.as_i64().is_some_and(|m| m & low == low)
+        {
+            return self.expr(x, want);
+        }
         let r = self.raw(s, want);
         match want {
             Some(w) => coerce(r, w),
@@ -2392,6 +2483,80 @@ fn ends_with_cast(text: &str) -> bool {
 /// A statement list's identity, for the scope it is printed as.
 fn key(stmts: &[Stmt]) -> usize {
     stmts.as_ptr() as usize
+}
+
+/// The host calls to write into the `if` right after them: a command whose response,
+/// or a channel or parameter whose value, that `if` alone reads, once, where its
+/// condition always evaluates it (not to the right of `&&`/`||`, which may skip it).
+fn inline_sites(
+    stmts: &[Stmt],
+    calls: &[HostCall],
+    bufs: &[Buf],
+    refs: &HashMap<tidy::Bound, usize>,
+    out: &mut HashSet<CallId>,
+) {
+    use tidy::Bound;
+    let count = |b: Bound| refs.get(&b).copied().unwrap_or(0);
+    for pair in stmts.windows(2) {
+        let [Stmt::Host(c), Stmt::If(cond, ..)] = pair else {
+            continue;
+        };
+        let read = match &calls[*c].kind {
+            HostKind::Command { .. } => Bound::Status(*c),
+            HostKind::Telemetry { value, time, .. } if count(Bound::Buf(*time)) == 0 => {
+                Bound::Buf(*value)
+            }
+            HostKind::Parameter { value, .. } => Bound::Buf(*value),
+            _ => continue,
+        };
+        if matches!(read, Bound::Buf(_)) && count(Bound::Status(*c)) != 0 {
+            continue;
+        }
+        let hit = |s: &Sym| match (s, read) {
+            (Sym::Status(x), Bound::Status(y)) => *x == y,
+            (Sym::Value(b, ..) | Sym::Raw(b, ..), Bound::Buf(y)) => *b == y,
+            _ => false,
+        };
+        // A read spanning several fields prints the value once per field (`a[0] == 0
+        // && a[1] == 0`, `from_be_bytes([a[0], a[1]])`): inlined, that is a call per
+        // field, after the first behind `&&`.
+        let mut one_field = true;
+        cond.walk(&mut |x| {
+            if let Sym::Value(b, off, len) | Sym::Raw(b, off, len) = x
+                && Bound::Buf(*b) == read
+            {
+                let fields = bufs[*b]
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.leaves_in(*off, *len))
+                    .map_or(0, |leaves| leaves.len());
+                one_field &= fields <= 1;
+            }
+        });
+        if count(read) == 1 && one_field && always_evaluated(cond, &hit) {
+            out.insert(*c);
+        }
+    }
+    for stmt in stmts {
+        for child in stmt.children() {
+            inline_sites(child, calls, bufs, refs, out);
+        }
+    }
+}
+
+/// Whether `s` reads what `hit` matches wherever it is evaluated: not only in the right
+/// of an `&&`/`||` or in an arm of a `select`, which Rust may not evaluate.
+fn always_evaluated(s: &Sym, hit: &dyn Fn(&Sym) -> bool) -> bool {
+    if hit(s) {
+        return true;
+    }
+    match s {
+        Sym::Un(_, _, a) | Sym::Bswap(_, _, a) => always_evaluated(a, hit),
+        Sym::Bin(_, BinOp::And | BinOp::Or, a, _) => always_evaluated(a, hit),
+        Sym::Bin(_, _, a, b) => always_evaluated(a, hit) || always_evaluated(b, hit),
+        Sym::Select(c, _, _) => always_evaluated(c, hit),
+        _ => false,
+    }
 }
 
 /// The labels a `break` or `continue` has to name: those that are not of the innermost

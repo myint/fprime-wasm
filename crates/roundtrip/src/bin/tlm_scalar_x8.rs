@@ -16,12 +16,11 @@ pub fn main() {
     let (scalar_i8_ch, _) = Ref.typeDemo.ScalarI8Ch();
     let (scalar_i16_ch, _) = Ref.typeDemo.ScalarI16Ch();
     let (scalar_i32_ch, _) = Ref.typeDemo.ScalarI32Ch();
-    let (scalar_i64_ch, _) = Ref.typeDemo.ScalarI64Ch();
     if (scalar_i32_ch as i64
         + (scalar_i8_ch as i64 as u64
             + (scalar_u32_ch as u64 + (scalar_u8_ch as u64 + scalar_u16_ch as u64) + scalar_u64_ch)
             + scalar_i16_ch as i64 as u64) as i64)
-        != 0 - scalar_i64_ch
+        != 0 - Ref.typeDemo.ScalarI64Ch().0
     {
         CdhCore.cmdDisp.CMD_NO_OP();
     }

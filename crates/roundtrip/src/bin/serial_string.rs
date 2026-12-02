@@ -226,13 +226,8 @@ pub fn main() {
             )
         };
         if (received.len() as u16) >= 16 {
-            unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 64, (t20 & 255) as u8) };
-            unsafe {
-                __store::<u8>(
-                    __frame0.as_mut_ptr() as usize + 65,
-                    (t20 as u32 >> 8 & 255) as u8,
-                )
-            };
+            unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 64, t20 as u8) };
+            unsafe { __store::<u8>(__frame0.as_mut_ptr() as usize + 65, (t20 as u32 >> 8) as u8) };
             unsafe { __store::<u32>(__frame0.as_mut_ptr() as usize + 6, 0) };
             unsafe {
                 __store::<u16>(

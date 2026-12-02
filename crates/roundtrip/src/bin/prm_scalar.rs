@@ -9,8 +9,7 @@ use roundtrip::*;
 
 #[fprime_main]
 pub fn main() {
-    let parameter1 = Ref.recvBuffComp.parameter1();
-    if parameter1 != 0 {
+    if Ref.recvBuffComp.parameter1() != 0 {
         CdhCore.cmdDisp.CMD_NO_OP();
     }
 }
