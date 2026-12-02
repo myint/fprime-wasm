@@ -10,20 +10,18 @@ use roundtrip::*;
 #[fprime_main]
 pub fn main() {
     set_fail_mode(FailMode::Permissive);
-    'b3: {
-        for _ in 0..5 {
-            if CdhCore.cmdDisp.CMD_NO_OP() == CmdResponse::Ok {
-                for _ in 0..10 {
-                    if CdhCore.events.EventsDropped().0 < 6 {
-                        break 'b3;
-                    }
-                    CdhCore.cmdDisp.CMD_NO_OP_STRING("WAIT");
+    for _ in 0..5 {
+        if CdhCore.cmdDisp.CMD_NO_OP() == CmdResponse::Ok {
+            for _ in 0..10 {
+                if CdhCore.events.EventsDropped().0 < 6 {
+                    return;
                 }
-                message(EventSeverity::WarningLow, "timed out");
-                return;
+                CdhCore.cmdDisp.CMD_NO_OP_STRING("WAIT");
             }
-            rsleep(1000);
+            message(EventSeverity::WarningLow, "timed out");
+            return;
         }
-        message(EventSeverity::WarningHi, "no-op never accepted");
+        rsleep(1000);
     }
+    message(EventSeverity::WarningHi, "no-op never accepted");
 }

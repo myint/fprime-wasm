@@ -45,6 +45,8 @@ pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
             break;
         }
     }
+    // Only once nothing else would turn those breaks into an `else`.
+    tail_returns(body);
     let refs = refs(body, calls);
     counted_loops(body, calls, &refs);
     test_first(body);
@@ -63,6 +65,55 @@ fn finish_loops(stmts: &mut [Stmt]) {
         }
         for child in stmt.children_mut() {
             finish_loops(child);
+        }
+    }
+}
+
+/// `stmts` ends the function, so leaving a block at its end is returning: write
+/// `break 'b` as `return`, and the block goes. A `return;` at the end says nothing.
+fn tail_returns(stmts: &mut Vec<Stmt>) {
+    while matches!(stmts.last(), Some(Stmt::Return(r)) if r.is_empty()) {
+        stmts.pop();
+    }
+    match stmts.last_mut() {
+        Some(Stmt::Block(label, inner)) => {
+            let label = *label;
+            let mut inner = std::mem::take(inner);
+            breaks_to_returns(&mut inner, label);
+            stmts.pop();
+            stmts.extend(inner);
+            tail_returns(stmts);
+        }
+        Some(Stmt::If(_, a, b)) => {
+            tail_returns(a);
+            tail_returns(b);
+            // An `if` that was only `return`s does nothing, as in [`simplify`]. A host
+            // call its condition reads is a statement of its own, and stays.
+            if a.is_empty() && b.is_empty() {
+                stmts.pop();
+                tail_returns(stmts);
+            }
+        }
+        Some(Stmt::Match(_, arms, default)) => {
+            for (_, arm) in arms {
+                tail_returns(arm);
+            }
+            tail_returns(default);
+        }
+        _ => {}
+    }
+}
+
+/// Every `break 'from` in `stmts` as `return;`.
+fn breaks_to_returns(stmts: &mut [Stmt], from: LabelId) {
+    for stmt in stmts {
+        if let Stmt::Break(l) = stmt
+            && *l == from
+        {
+            *stmt = Stmt::Return(vec![]);
+        }
+        for child in stmt.children_mut() {
+            breaks_to_returns(child, from);
         }
     }
 }

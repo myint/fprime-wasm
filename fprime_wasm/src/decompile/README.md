@@ -119,7 +119,8 @@ is faithful but unreadable. `tidy.rs` rewrites it into code a person would write
 * **`while` loops:** a loop that tests first (`loop { if !c { break } body }`) is
   prepared for `render` to print as `while c { body }`.
 * Breaks are re-aimed at the loop when that is equivalent. A `return` from a final
-  loop becomes a `break`.
+  loop becomes a `break`. A block that ends the function goes: a `break` out of it is
+  a `return`.
 
 ### 4. `render`: print Rust
 
@@ -254,58 +255,56 @@ pub fn main() {
     set_fail_mode(FailMode::Permissive);
     let serial_in_0 = serial_in!(u32, 0);
     let serial_out_0 = serial_out!(u32, 0);
-    'b1: {
-        'b2: {
-            for _ in 0..5 {
-                if CdhCore.cmdDisp.CMD_NO_OP() == CmdResponse::Ok {
-                    break 'b2;
-                }
-                rsleep(1000);
+    'b2: {
+        for _ in 0..5 {
+            if CdhCore.cmdDisp.CMD_NO_OP() == CmdResponse::Ok {
+                break 'b2;
             }
-            message(EventSeverity::WarningHi, "no-op never accepted");
-            break 'b1;
+            rsleep(1000);
         }
-        while CdhCore.events.EventsDropped().0 > 5 {
-            rsleep(100);
-        }
-        for i in 0..3 {
-            let received = serial_in_0.recv_block();
-            let (commands_dispatched, _) = CdhCore.cmdDisp.CommandsDispatched();
-            serial_out_0.send((i + (received + commands_dispatched) as i32) as u32);
-            'b87: {
-                'b88: {
-                    'b89: {
-                        match received {
-                            0 => {
-                                break 'b89;
-                            }
-                            1 => {
-                                break 'b88;
-                            }
-                            _ => {}
+        message(EventSeverity::WarningHi, "no-op never accepted");
+        return;
+    }
+    while CdhCore.events.EventsDropped().0 > 5 {
+        rsleep(100);
+    }
+    for i in 0..3 {
+        let received = serial_in_0.recv_block();
+        let (commands_dispatched, _) = CdhCore.cmdDisp.CommandsDispatched();
+        serial_out_0.send((i + (received + commands_dispatched) as i32) as u32);
+        'b87: {
+            'b88: {
+                'b89: {
+                    match received {
+                        0 => {
+                            break 'b89;
                         }
-                        message(EventSeverity::ActivityLo, "unknown request");
-                        break 'b87;
+                        1 => {
+                            break 'b88;
+                        }
+                        _ => {}
                     }
-                    Ref.typeDemo.SEND_SCALARS(ScalarStruct {
-                        i8: -1,
-                        i16: 2,
-                        i32: 3,
-                        i64: 4,
-                        u8: 5,
-                        u16: 6,
-                        u32: commands_dispatched,
-                        u64: 8,
-                        f32: 1.5,
-                        f64: 2.5,
-                    });
+                    message(EventSeverity::ActivityLo, "unknown request");
                     break 'b87;
                 }
-                Ref.typeDemo.CHOICE_PAIR(ChoicePair {
-                    firstChoice: ONE,
-                    secondChoice: RED,
+                Ref.typeDemo.SEND_SCALARS(ScalarStruct {
+                    i8: -1,
+                    i16: 2,
+                    i32: 3,
+                    i64: 4,
+                    u8: 5,
+                    u16: 6,
+                    u32: commands_dispatched,
+                    u64: 8,
+                    f32: 1.5,
+                    f64: 2.5,
                 });
+                break 'b87;
             }
+            Ref.typeDemo.CHOICE_PAIR(ChoicePair {
+                firstChoice: ONE,
+                secondChoice: RED,
+            });
         }
     }
 }
@@ -328,10 +327,9 @@ What came back, and how:
 
 What did not come back:
 
-* **The early exits** are labelled blocks. The `ok` flag and the `return` were both
-  compiled into branches out of nested blocks, and nothing yet recognises "break out
-  of a `for` to skip the code after it" as `if !ok { ...; return; }`. The code is
-  equivalent, just not idiomatic.
+* **The `ok` flag** is a labelled block. It was compiled into a branch out of the
+  loop that skips the code after it, and nothing yet recognises that as
+  `if !ok { ...; return; }`. The code is equivalent, just not idiomatic.
 * **The `match`** is a jump table followed by the arms' code, which is how a Wasm
   `br_table` arrives. Moving each arm's body into the `match` arm it jumps from is not
   done yet.

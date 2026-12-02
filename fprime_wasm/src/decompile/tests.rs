@@ -1365,3 +1365,55 @@ fn a_merge_before_a_loop_does_not_speak_for_later_iterations() {
     let body = main_body(wat, None);
     assert!(body.contains("__load::<u8>(100)"), "{body}");
 }
+
+#[test]
+fn leaving_a_block_that_ends_main_is_returning() {
+    // A no-op retried until it is accepted, then a sleep that the accepted path skips.
+    // The block ends `main` once the store after it is gone.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (block $done
+      (loop $retry
+        (br_if $done (i32.eqz (call $cmd (i32.const 16) (i32.const 13))))
+        (call $rsleep (i64.const 1000))
+        (br_if $retry (call $cmd (i32.const 16) (i32.const 13))))
+      (call $rsleep (i64.const 5000)))
+    ;; Dropped as a dead store, but only after the block has been structured.
+    (i32.store (i32.const 64) (i32.const 1)))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(!body.contains("'b"), "{body}");
+    assert!(body.contains("return;"), "{body}");
+    assert!(body.contains("rsleep(5000);"), "{body}");
+}
+
+#[test]
+fn an_if_that_only_returned_at_the_end_goes() {
+    // From review: the trailing `if` in the block that ends `$h` only returned, so once
+    // the block is flattened, it is empty.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func $h (param i32)
+    (block $b
+      (br_if $b (local.get 0))
+      (call $rsleep (i64.const 1))
+      (call $h (i32.sub (local.get 0) (i32.const 1)))
+      (if (local.get 0) (then (return))))
+    (i32.store (i32.const 64) (i32.const 1)))
+  (func (export "main")
+    (call $h (call $cmd (i32.const 16) (i32.const 13))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let source = decompiled(wat, Some(&dictionary())).expect("decompiles");
+    assert!(!source.contains("{\n        }"), "{source}");
+    assert!(!source.contains("{\n            }"), "{source}");
+    assert!(source.contains("rsleep(1);"), "{source}");
+}
