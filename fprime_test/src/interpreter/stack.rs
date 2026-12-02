@@ -13,25 +13,33 @@ use spacewasm::{Engine, Memory};
 /// conventional and unlikely to be a value the sequence would store.
 const POISON: u8 = 0xA5;
 
-/// Fill the guest's stack region with [`POISON`], returning its size.
+/// The guest's stack region: its size, and which global is its stack pointer.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Region {
+    pub reserved: usize,
+    pub pointer: usize,
+}
+
+/// Fill the guest's stack region with [`POISON`], returning where it is.
 ///
 /// Returns `None` when the module declares no mutable `i32` global, which means the
 /// linker found no need for a stack pointer and the sequence keeps everything in the
 /// operand stack.
-pub(super) fn paint(memory: &Memory, engine: &Engine, guest_memory: u64) -> Option<usize> {
+pub(super) fn paint(memory: &Memory, engine: &Engine, guest_memory: u64) -> Option<Region> {
     let module = engine.store.modules().last().expect("module was pushed");
     // Read before the run: these globals are mutable and `__stack_pointer` is exactly
     // the one the sequence decrements.
-    let top = module
+    let (pointer, top) = module
         .globals
         .iter()
-        .filter_map(|global| match global.value() {
+        .enumerate()
+        .filter_map(|(index, global)| match global.value() {
             spacewasm::Value::I32(value) if global.type_.mutable && value > 0 => {
-                usize::try_from(value).ok()
+                Some((index, usize::try_from(value).ok()?))
             }
             _ => None,
         })
-        .max()?;
+        .max_by_key(|(_, top)| *top)?;
 
     if top as u64 > guest_memory {
         return None;
@@ -47,7 +55,19 @@ pub(super) fn paint(memory: &Memory, engine: &Engine, guest_memory: u64) -> Opti
             .store_u8(address, POISON)
             .expect("address is within the slice checked above");
     }
-    Some(top)
+    Some(Region {
+        reserved: top,
+        pointer,
+    })
+}
+
+/// The stack pointer's value when the run stopped.
+pub(super) fn pointer(engine: &Engine, region: Region) -> i32 {
+    let module = engine.store.modules().last().expect("module was pushed");
+    match module.globals.get(region.pointer).map(|g| g.value()) {
+        Some(spacewasm::Value::I32(sp)) => sp,
+        _ => unreachable!("found as an `i32` global when painting"),
+    }
 }
 
 /// How far into a poisoned stack region the sequence wrote.

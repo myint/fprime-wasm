@@ -496,17 +496,24 @@ fn stack(report: &Report) -> usize {
     report.guest_stack.as_ref().map_or(0, |s| s.used)
 }
 
-/// Whether a run overran its guest stack: it reached the bottom of the reservation, or
-/// trapped on memory before its first frame was even in place.
+/// Scratch a leaf function keeps below the stack pointer without moving it, at most:
+/// `compiler_builtins`' unaligned `memcpy` takes 16 bytes.
+const LEAF_SCRATCH: i32 = 16;
+
+/// Whether a run overran its guest stack: it reached the bottom of the reservation,
+/// trapped on memory before its first frame was even in place, or trapped on memory with
+/// the stack all but full and no room below the stack pointer for a leaf function's
+/// scratch (whose store then wrapped past the bottom of memory, leaving `used` short of
+/// the reservation).
 fn overflowed(report: &Report) -> bool {
     let trapped = matches!(
         &report.outcome,
         fprime_test::Outcome::Trapped(t) if t.contains("MemoryOutOfBounds")
     );
-    report
-        .guest_stack
-        .as_ref()
-        .is_some_and(|s| s.used >= s.reserved || (trapped && s.used == 0))
+    report.guest_stack.as_ref().is_some_and(|s| {
+        let leaf_overran = s.pointer < LEAF_SCRATCH && s.used + 64 >= s.reserved;
+        s.used >= s.reserved || (trapped && (s.used == 0 || leaf_overran))
+    })
 }
 
 /// How `recompiled` compares to `original`.

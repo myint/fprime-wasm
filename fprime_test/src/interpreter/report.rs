@@ -38,6 +38,11 @@ pub struct GuestStack {
     pub reserved: usize,
     /// Bytes the sequence actually touched, at its deepest.
     pub used: usize,
+    /// The stack pointer when the run stopped: back at `reserved` after a return, the
+    /// frame it was in after a trap. A leaf function (`memcpy`, say) keeps scratch below
+    /// the pointer without moving it, so a trap with the pointer near 0 can be a stack
+    /// overrun that `used` never shows: the store wrapped past the bottom of memory.
+    pub pointer: i32,
 }
 
 impl GuestStack {
@@ -100,7 +105,8 @@ mod tests {
         assert_eq!(
             GuestStack {
                 reserved: 512,
-                used: 328
+                used: 328,
+                pointer: 512,
             }
             .headroom(),
             184
@@ -109,7 +115,8 @@ mod tests {
         assert_eq!(
             GuestStack {
                 reserved: 512,
-                used: 600
+                used: 600,
+                pointer: 512,
             }
             .headroom(),
             0

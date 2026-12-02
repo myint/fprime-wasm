@@ -111,7 +111,8 @@ fn run_inner(bytes: Vec<u8>, limits: &Limits, shared: &host::Ctx) -> Result<Repo
     };
 
     // Re-acquired now growth (if any) is done; held earlier it would have blocked `grow`.
-    let guest_stack = stack_region.map(|reserved| {
+    let guest_stack = stack_region.map(|region| {
+        let reserved = region.reserved;
         let used = match &engine
             .store
             .modules()
@@ -122,7 +123,11 @@ fn run_inner(bytes: Vec<u8>, limits: &Limits, shared: &host::Ctx) -> Result<Repo
             Some(MemoryKind::Owned(memory)) => stack::used(memory, reserved),
             _ => 0,
         };
-        GuestStack { reserved, used }
+        GuestStack {
+            reserved,
+            used,
+            pointer: stack::pointer(&engine, region),
+        }
     });
 
     Ok(Report {
