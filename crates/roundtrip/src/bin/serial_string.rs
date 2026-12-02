@@ -92,26 +92,25 @@ pub fn main() {
             v1 = __frame0.as_mut_ptr() as i32 + 106;
             v2 = (__wire::<_, 42>(&received, 2, 1, false) as i32) << 16
                 | (__wire::<_, 42>(&received, 3, 1, false) as i32) << 24;
-            'l52: loop {
+            loop {
                 t0 = unsafe { __load::<u32>(((v0 + 4) as u32) as usize) } as i32;
                 unsafe {
                     __store::<u32>((v1 as u32) as usize, v2 as u32 >> 16 | (t0 << 16) as u32)
                 };
                 if ((v1 + 8) as u32)
-                    < (__frame0.as_mut_ptr() as i32
+                    >= (__frame0.as_mut_ptr() as i32
                         + 106
                         + (received.len() as u16 as u32 & 4_294_967_292) as i32)
                         as u32
                 {
-                    let t1 = v0 + 4;
-                    let t2 = v1 + 4;
-                    let t3 = t0;
-                    v0 = t1;
-                    v1 = t2;
-                    v2 = t3;
-                    continue 'l52;
+                    break;
                 }
-                break 'l52;
+                let t1 = v0 + 4;
+                let t2 = v1 + 4;
+                let t3 = t0;
+                v0 = t1;
+                v1 = t2;
+                v2 = t3;
             }
             v3 = v0 + 4;
             v4 = v1 + 4;
@@ -153,19 +152,18 @@ pub fn main() {
             v9 = v6;
             v10 = v7;
             v11 = v8 & 7;
-            'l60: loop {
+            loop {
                 let t6 = unsafe { __load::<u8>((v10 as u32) as usize) } as i32;
                 unsafe { __store::<u8>((v9 as u32) as usize, t6 as u8) };
-                if v11 + -1 != 0 {
-                    let t7 = v9 + 1;
-                    let t8 = v10 + 1;
-                    let t9 = v11 + -1;
-                    v9 = t7;
-                    v10 = t8;
-                    v11 = t9;
-                    continue 'l60;
+                if v11 + -1 == 0 {
+                    break;
                 }
-                break 'l60;
+                let t7 = v9 + 1;
+                let t8 = v10 + 1;
+                let t9 = v11 + -1;
+                v9 = t7;
+                v10 = t8;
+                v11 = t9;
             }
             v12 = v9 + 1;
             v13 = v10 + 1;
@@ -173,7 +171,7 @@ pub fn main() {
         if ((v8 + -1) as u32) >= 7 {
             v14 = v12;
             v15 = v13;
-            'l63: loop {
+            loop {
                 let t10 = unsafe { __load::<u8>((v15 as u32) as usize) } as i32;
                 unsafe { __store::<u8>((v14 as u32) as usize, t10 as u8) };
                 let t11 = unsafe { __load::<u8>((v15 as u32) as usize + 1) } as i32;
@@ -190,14 +188,13 @@ pub fn main() {
                 unsafe { __store::<u8>((v14 as u32) as usize + 6, t16 as u8) };
                 let t17 = unsafe { __load::<u8>((v15 as u32) as usize + 7) } as i32;
                 unsafe { __store::<u8>((v14 as u32) as usize + 7, t17 as u8) };
-                if v14 + 8 != v6 + v8 {
-                    let t18 = v14 + 8;
-                    let t19 = v15 + 8;
-                    v14 = t18;
-                    v15 = t19;
-                    continue 'l63;
+                if v14 + 8 == v6 + v8 {
+                    break;
                 }
-                break 'l63;
+                let t18 = v14 + 8;
+                let t19 = v15 + 8;
+                v14 = t18;
+                v15 = t19;
             }
         }
     }
@@ -253,26 +250,25 @@ pub fn main() {
                 v16 = __frame0.as_mut_ptr() as i32 + 146;
                 v17 = __frame0.as_mut_ptr() as i32 + 66;
                 v18 = ((t20 as u32 >> 16 & 255) << 16 | (t20 as u32 >> 24 & 255) << 24) as i32;
-                'l95: loop {
+                loop {
                     t30 = unsafe { __load::<u32>(((v16 + 4) as u32) as usize) } as i32;
                     unsafe {
                         __store::<u32>((v17 as u32) as usize, v18 as u32 >> 16 | (t30 << 16) as u32)
                     };
                     if ((v17 + 8) as u32)
-                        < (__frame0.as_mut_ptr() as i32
+                        >= (__frame0.as_mut_ptr() as i32
                             + 66
                             + (received.len() as u16 as u32 + 4_294_967_294 & 4_294_967_292) as i32)
                             as u32
                     {
-                        let t31 = v16 + 4;
-                        let t32 = v17 + 4;
-                        let t33 = t30;
-                        v16 = t31;
-                        v17 = t32;
-                        v18 = t33;
-                        continue 'l95;
+                        break;
                     }
-                    break 'l95;
+                    let t31 = v16 + 4;
+                    let t32 = v17 + 4;
+                    let t33 = t30;
+                    v16 = t31;
+                    v17 = t32;
+                    v18 = t33;
                 }
                 v19 = v16 + 4;
                 v20 = v17 + 4;
@@ -313,19 +309,18 @@ pub fn main() {
                 v25 = v22;
                 v26 = v23;
                 v27 = v24 & 7;
-                'l103: loop {
+                loop {
                     let t36 = unsafe { __load::<u8>((v26 as u32) as usize) } as i32;
                     unsafe { __store::<u8>((v25 as u32) as usize, t36 as u8) };
-                    if v27 + -1 != 0 {
-                        let t37 = v25 + 1;
-                        let t38 = v26 + 1;
-                        let t39 = v27 + -1;
-                        v25 = t37;
-                        v26 = t38;
-                        v27 = t39;
-                        continue 'l103;
+                    if v27 + -1 == 0 {
+                        break;
                     }
-                    break 'l103;
+                    let t37 = v25 + 1;
+                    let t38 = v26 + 1;
+                    let t39 = v27 + -1;
+                    v25 = t37;
+                    v26 = t38;
+                    v27 = t39;
                 }
                 v28 = v25 + 1;
                 v29 = v26 + 1;
@@ -333,7 +328,7 @@ pub fn main() {
             if ((v24 + -1) as u32) >= 7 {
                 v30 = v28;
                 v31 = v29;
-                'l106: loop {
+                loop {
                     let t40 = unsafe { __load::<u8>((v31 as u32) as usize) } as i32;
                     unsafe { __store::<u8>((v30 as u32) as usize, t40 as u8) };
                     let t41 = unsafe { __load::<u8>((v31 as u32) as usize + 1) } as i32;
@@ -350,14 +345,13 @@ pub fn main() {
                     unsafe { __store::<u8>((v30 as u32) as usize + 6, t46 as u8) };
                     let t47 = unsafe { __load::<u8>((v31 as u32) as usize + 7) } as i32;
                     unsafe { __store::<u8>((v30 as u32) as usize + 7, t47 as u8) };
-                    if v30 + 8 != v22 + v24 {
-                        let t48 = v30 + 8;
-                        let t49 = v31 + 8;
-                        v30 = t48;
-                        v31 = t49;
-                        continue 'l106;
+                    if v30 + 8 == v22 + v24 {
+                        break;
                     }
-                    break 'l106;
+                    let t48 = v30 + 8;
+                    let t49 = v31 + 8;
+                    v30 = t48;
+                    v31 = t49;
                 }
             }
         }

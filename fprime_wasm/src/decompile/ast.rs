@@ -30,6 +30,10 @@ pub enum Stmt {
     If(S, Vec<Stmt>, Vec<Stmt>),
     Block(LabelId, Vec<Stmt>),
     Loop(LabelId, Vec<Stmt>),
+    /// `for var in counted { body }`: a loop whose counter only ever holds constants, and
+    /// that nothing outside the loop reads. Rust semantics: falling off the body is the
+    /// next iteration.
+    For(LabelId, VarId, Counted, Vec<Stmt>),
     Break(LabelId),
     Continue(LabelId),
     Return(Vec<S>),
@@ -64,7 +68,7 @@ impl Stmt {
     pub fn children_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
         match self {
             Stmt::If(_, a, b) => vec![a, b],
-            Stmt::Block(_, body) | Stmt::Loop(_, body) => vec![body],
+            Stmt::Block(_, body) | Stmt::Loop(_, body) | Stmt::For(.., body) => vec![body],
             Stmt::Match(_, arms, default) => {
                 let mut out: Vec<&mut Vec<Stmt>> = arms.iter_mut().map(|(_, b)| b).collect();
                 out.push(default);
@@ -77,7 +81,7 @@ impl Stmt {
     pub fn children(&self) -> Vec<&Vec<Stmt>> {
         match self {
             Stmt::If(_, a, b) => vec![a, b],
-            Stmt::Block(_, body) | Stmt::Loop(_, body) => vec![body],
+            Stmt::Block(_, body) | Stmt::Loop(_, body) | Stmt::For(.., body) => vec![body],
             Stmt::Match(_, arms, default) => {
                 let mut out: Vec<&Vec<Stmt>> = arms.iter().map(|(_, b)| b).collect();
                 out.push(default);
@@ -85,6 +89,21 @@ impl Stmt {
             }
             _ => vec![],
         }
+    }
+}
+
+/// The values a counted loop's counter takes: `first`, `first + step`, …, `last`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    pub first: i64,
+    pub last: i64,
+    /// Never zero.
+    pub step: i64,
+}
+
+impl Counted {
+    pub fn trips(&self) -> i64 {
+        (self.last - self.first) / self.step + 1
     }
 }
 

@@ -6,7 +6,7 @@
 //! temporaries that only fed values the executor already folded.
 
 use super::ast::*;
-use super::sym::{self, S, Sym, VarId};
+use super::sym::{self, BufId, CallId, S, Sym, VarId};
 use std::collections::{HashMap, HashSet};
 
 /// Replace each [`Stmt::Edge`] with the assignments it carries.
@@ -39,6 +39,9 @@ pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
             break;
         }
     }
+    let refs = refs(body, calls);
+    counted_loops(body, calls, &refs);
+    test_first(body);
     finish_loops(body);
     // `return;` at the very end of a function says nothing.
     while matches!(body.last(), Some(Stmt::Return(r)) if r.is_empty()) {
@@ -55,6 +58,288 @@ fn finish_loops(stmts: &mut [Stmt]) {
         for child in stmt.children_mut() {
             finish_loops(child);
         }
+    }
+}
+
+/// Every `break 'from` in `stmts` as `break 'to`.
+fn retarget(stmts: &mut [Stmt], from: LabelId, to: LabelId) {
+    for stmt in stmts {
+        if let Stmt::Break(l) = stmt
+            && *l == from
+        {
+            *l = to;
+        }
+        for child in stmt.children_mut() {
+            retarget(child, from, to);
+        }
+    }
+}
+
+/// How often each variable is read or assigned.
+fn var_refs(body: &[Stmt], calls: &[HostCall]) -> HashMap<VarId, usize> {
+    let mut refs = var_uses(body, calls);
+    walk(body, &mut |stmt| {
+        if let Stmt::Assign(v, _) = stmt {
+            *refs.entry(*v).or_default() += 1;
+        }
+    });
+    refs
+}
+
+/// Something a statement binds and others read: a variable, or what a host call returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Bound {
+    Var(VarId),
+    Status(CallId),
+    Buf(BufId),
+}
+
+/// How often each binding is read, or (a variable) assigned.
+fn refs(stmts: &[Stmt], calls: &[HostCall]) -> HashMap<Bound, usize> {
+    let mut refs: HashMap<Bound, usize> = HashMap::new();
+    walk(stmts, &mut |stmt| {
+        if let Stmt::Assign(v, _) = stmt {
+            *refs.entry(Bound::Var(*v)).or_default() += 1;
+        }
+        values(stmt, calls, &mut |s| {
+            s.walk(&mut |x| {
+                let bound = match x {
+                    Sym::Var(v, _) => Bound::Var(*v),
+                    Sym::Status(c) => Bound::Status(*c),
+                    Sym::Value(b, ..) | Sym::Raw(b, ..) => Bound::Buf(*b),
+                    _ => return,
+                };
+                *refs.entry(bound).or_default() += 1;
+            })
+        });
+    });
+    refs
+}
+
+/// Everything `stmts` binds.
+fn bound_in(stmts: &[Stmt], calls: &[HostCall]) -> Vec<Bound> {
+    let mut out = Vec::new();
+    walk(stmts, &mut |stmt| match stmt {
+        Stmt::Assign(v, _) | Stmt::Let(v, _) | Stmt::Load(v, ..) | Stmt::Intrinsic(Some(v), ..) => {
+            out.push(Bound::Var(*v))
+        }
+        Stmt::Call(_, _, results) => out.extend(results.iter().map(|v| Bound::Var(*v))),
+        Stmt::Host(c) => {
+            out.push(Bound::Status(*c));
+            match &calls[*c].kind {
+                HostKind::Telemetry { value, time, .. } => {
+                    out.extend([Bound::Buf(*value), Bound::Buf(*time)])
+                }
+                HostKind::Parameter { value, .. } | HostKind::Time(value) => {
+                    out.push(Bound::Buf(*value))
+                }
+                HostKind::SerialRecv { data, .. } => out.push(Bound::Buf(*data)),
+                _ => {}
+            }
+        }
+        _ => {}
+    });
+    out
+}
+
+/// Iterations a counted loop is run for, at most, to find what its counter takes.
+const MAX_TRIPS: i64 = 1 << 20;
+
+/// Find the loops LLVM compiled from a `for` over a range, and write them as one.
+///
+/// A range loop arrives tested at the bottom, with its counter rewritten however LLVM
+/// liked (`for _ in 0..5` counts down from 5):
+///
+/// ```text
+/// v = a; loop { body; if c(v) { v = next(v); continue } break }
+/// ```
+///
+/// When `c` and `next` depend on `v` alone, running them from `a` gives every value the
+/// counter takes. If those step evenly and nothing but the loop touches `v`, the loop
+/// is `for v in …`, whatever `c` and `next` were spelled as.
+fn counted_loops(stmts: &mut Vec<Stmt>, calls: &[HostCall], refs: &HashMap<Bound, usize>) {
+    for stmt in stmts.iter_mut() {
+        for child in stmt.children_mut() {
+            counted_loops(child, calls, refs);
+        }
+    }
+    let mut i = 0;
+    while i < stmts.len() {
+        if let Some((init, var, counted)) = counted_loop(stmts, i, calls, refs) {
+            let Stmt::Loop(label, mut inner) = stmts.remove(i) else {
+                unreachable!("checked to be a loop")
+            };
+            // The test and the step: the range says both now.
+            inner.truncate(inner.len() - 2);
+            stmts.insert(i, Stmt::For(label, var, counted, inner));
+            stmts.remove(init);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// The loop at `stmts[i]` as a counted one: where its counter is set, the counter, and
+/// the values it takes.
+fn counted_loop(
+    stmts: &[Stmt],
+    i: usize,
+    calls: &[HostCall],
+    refs: &HashMap<Bound, usize>,
+) -> Option<(usize, VarId, Counted)> {
+    let Stmt::Loop(label, inner) = &stmts[i] else {
+        return None;
+    };
+    let [body @ .., Stmt::If(cond, then, els), Stmt::Break(out)] = inner.as_slice() else {
+        return None;
+    };
+    if out != label || !els.is_empty() {
+        return None;
+    }
+    let [temps @ .., Stmt::Assign(var, next), Stmt::Continue(again)] = then.as_slice() else {
+        return None;
+    };
+    if again != label {
+        return None;
+    }
+    let var = *var;
+    // `let t0 = v0 + -1; v0 = t0;`: the step through temporaries.
+    let mut next = next.clone();
+    for stmt in temps.iter().rev() {
+        let Stmt::Let(t, value) = stmt else {
+            return None;
+        };
+        next = substitute_var(&next, *t, value);
+    }
+    // The body neither repeats the loop some other way nor changes the counter.
+    let mut other = false;
+    walk(body, &mut |s| match s {
+        Stmt::Continue(l) => other |= l == label,
+        Stmt::Assign(v, _) => other |= *v == var,
+        _ => {}
+    });
+    if other {
+        return None;
+    }
+    // Where the counter starts: a constant, with nothing between that and the loop
+    // touching it.
+    let mut init = None;
+    for j in (0..i).rev() {
+        if let Stmt::Assign(v, start) = &stmts[j]
+            && *v == var
+        {
+            init = Some((j, start.clone()));
+            break;
+        }
+        if var_refs(std::slice::from_ref(&stmts[j]), calls).contains_key(&var) {
+            return None;
+        }
+    }
+    let (init, start) = init?;
+    start.as_i64()?;
+    // Nothing outside the loop reads the counter: it is gone once the loop is a `for`.
+    let local = self::refs(&stmts[init..=i], calls);
+    if refs.get(&Bound::Var(var)) != local.get(&Bound::Var(var)) {
+        return None;
+    }
+    // Nor anything else the body binds: Rust holds that a `for` may not run at all, so
+    // a binding the body assigns would be possibly-uninitialised after it, where the
+    // bottom-tested loop always ran once.
+    if bound_in(body, calls)
+        .iter()
+        .any(|b| refs.get(b) != local.get(b))
+    {
+        return None;
+    }
+    let depends_on_var_alone = |s: &S| {
+        !s.any(&|x| match x {
+            Sym::Var(v, _) => *v != var,
+            Sym::I32(_) | Sym::I64(_) => false,
+            Sym::Un(..) | Sym::Bin(..) | Sym::Select(..) | Sym::Bswap(..) => false,
+            _ => true,
+        })
+    };
+    if !depends_on_var_alone(cond) || !depends_on_var_alone(&next) {
+        return None;
+    }
+
+    let mut current = start;
+    let first = current.as_i64()?;
+    let mut last = first;
+    let mut step = None;
+    let mut trips = 1;
+    loop {
+        let go = substitute_var(cond, var, &current).as_i64()?;
+        if go == 0 {
+            break;
+        }
+        current = substitute_var(&next, var, &current);
+        let value = current.as_i64()?;
+        let delta = value.checked_sub(last)?;
+        if delta == 0 || *step.get_or_insert(delta) != delta {
+            return None;
+        }
+        last = value;
+        trips += 1;
+        if trips > MAX_TRIPS {
+            return None;
+        }
+    }
+    // A loop that never repeats is not a range worth the name. `step_by` takes a
+    // `usize`, 32 bits on the target, and the trip count must fit too.
+    let step = step?;
+    if step.unsigned_abs() > u64::from(u32::MAX) || last.checked_sub(first).is_none() {
+        return None;
+    }
+    Some((init, var, Counted { first, last, step }))
+}
+
+/// `s` with variable `var` (of whatever type) replaced by `to`.
+fn substitute_var(s: &S, var: VarId, to: &S) -> S {
+    let mut found = None;
+    s.walk(&mut |x| {
+        if let Sym::Var(v, _) = x
+            && *v == var
+        {
+            found = Some(x.clone());
+        }
+    });
+    match found {
+        Some(from) => s.substitute(&from, to),
+        None => s.clone(),
+    }
+}
+
+/// A loop that still tests at the bottom, `body; if c { step; continue } break`, as the
+/// loop a person writes: `body; if !c { break } step`.
+fn test_first(stmts: &mut [Stmt]) {
+    for stmt in stmts.iter_mut() {
+        for child in stmt.children_mut() {
+            test_first(child);
+        }
+        let Stmt::Loop(label, inner) = stmt else {
+            continue;
+        };
+        let label = *label;
+        let n = inner.len();
+        let tail = match &inner[..] {
+            [.., Stmt::If(_, then, els), Stmt::Break(out)] => {
+                *out == label
+                    && els.is_empty()
+                    && matches!(then.last(), Some(Stmt::Continue(l)) if *l == label)
+            }
+            _ => false,
+        };
+        if !tail {
+            continue;
+        }
+        inner.pop();
+        let Some(Stmt::If(c, then, _)) = inner.pop() else {
+            unreachable!("checked above")
+        };
+        debug_assert_eq!(inner.len(), n - 2);
+        inner.push(Stmt::If(sym::eqz(c), vec![Stmt::Break(label)], vec![]));
+        inner.extend(then);
     }
 }
 
@@ -154,6 +439,12 @@ fn simplify(body: &mut Vec<Stmt>) {
         match stmt {
             Stmt::Block(label, mut inner) => {
                 simplify(&mut inner);
+                // Leaving a loop that ends the block is leaving the block: say so of the
+                // loop, and the block may go.
+                if let Some(Stmt::Loop(l, looped)) = inner.last_mut() {
+                    let l = *l;
+                    retarget(looped, label, l);
+                }
                 loop {
                     strip_tail(&mut inner, label, false);
                     if !hoist_tail(&mut inner, label) {

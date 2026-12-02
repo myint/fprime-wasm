@@ -283,3 +283,21 @@ name = "mixed_max"
 required-features = ["wasm"]
 test = false
 bench = false
+
+[[bin]]
+name = "loop_range"
+required-features = ["wasm"]
+test = false
+bench = false
+
+[[bin]]
+name = "loop_retry"
+required-features = ["wasm"]
+test = false
+bench = false
+
+[[bin]]
+name = "loop_while"
+required-features = ["wasm"]
+test = false
+bench = false

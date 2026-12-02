@@ -510,6 +510,10 @@ struct Func<'f, 'a> {
     ports: BTreeMap<String, String>,
     modes: HashMap<CallId, Mode>,
     loops: HashSet<LabelId>,
+    /// Labels a `break` or `continue` names: the rest go unnamed.
+    named: HashSet<LabelId>,
+    /// The loops and labeled blocks around the statement being printed, innermost last.
+    enclosing: Vec<LabelId>,
     /// Bindings used outside the block that computes them: declared earlier, in the
     /// innermost block enclosing every use, and assigned where they were computed.
     hoisted: HashSet<Binding>,
@@ -536,6 +540,8 @@ impl<'f, 'a> Func<'f, 'a> {
             ports: BTreeMap::new(),
             modes: HashMap::new(),
             loops: HashSet::new(),
+            named: HashSet::new(),
+            enclosing: Vec::new(),
             hoisted: HashSet::new(),
             decls: HashMap::new(),
             reassigned: HashSet::new(),
@@ -555,7 +561,7 @@ impl<'f, 'a> Func<'f, 'a> {
         self.scope_walk(body, &mut chain, &mut declared, &mut used);
         let mut loop_bodies = HashSet::new();
         tidy::walk(body, &mut |stmt| {
-            if let Stmt::Loop(_, inner) = stmt {
+            if let Stmt::Loop(_, inner) | Stmt::For(.., inner) = stmt {
                 loop_bodies.insert(key(inner));
             }
         });
@@ -762,11 +768,39 @@ impl<'f, 'a> Func<'f, 'a> {
         // Loops, for labels.
         let mut loops = HashSet::new();
         tidy::walk(body, &mut |stmt| {
-            if let Stmt::Loop(l, _) = stmt {
+            if let Stmt::Loop(l, _) | Stmt::For(l, ..) = stmt {
                 loops.insert(*l);
             }
         });
         self.loops = loops;
+        let mut named = HashSet::new();
+        named_labels(body, &mut Vec::new(), &mut named);
+        self.named = named;
+
+        // A `for` counter is `i`, `j`, `k` by how deep it is nested, as a person would
+        // name it: loops side by side both count with `i`.
+        fn counter_names(stmts: &[Stmt], depth: usize, out: &mut Vec<(VarId, &'static str)>) {
+            for stmt in stmts {
+                let deeper = match stmt {
+                    Stmt::For(_, v, ..) => {
+                        if let Some(name) = ["i", "j", "k"].get(depth) {
+                            out.push((*v, name));
+                        }
+                        depth + 1
+                    }
+                    _ => depth,
+                };
+                for child in stmt.children() {
+                    counter_names(child, deeper, out);
+                }
+            }
+        }
+        let mut counter_list = Vec::new();
+        counter_names(body, 0, &mut counter_list);
+        for (v, name) in counter_list {
+            self.taken.insert(name.to_string());
+            self.names.insert(Binding::Var(v), name.to_string());
+        }
 
         // Names, in program order.
         let mut order: Vec<Binding> = Vec::new();
@@ -775,7 +809,7 @@ impl<'f, 'a> Func<'f, 'a> {
                 order.push(Binding::Var(*v))
             }
             Stmt::Call(_, _, results) => order.extend(results.iter().map(|v| Binding::Var(*v))),
-            Stmt::Assign(v, _) => order.push(Binding::Var(*v)),
+            Stmt::Assign(v, _) | Stmt::For(_, v, ..) => order.push(Binding::Var(*v)),
             Stmt::Host(c) => {
                 order.push(Binding::Status(*c));
                 for (b, buf) in bufs.iter().enumerate() {
@@ -933,7 +967,7 @@ impl<'f, 'a> Func<'f, 'a> {
                         again.insert(*v);
                     }
                 }
-                let looped = in_loop || matches!(stmt, Stmt::Loop(..));
+                let looped = in_loop || matches!(stmt, Stmt::Loop(..) | Stmt::For(..));
                 for child in stmt.children() {
                     assigns(child, looped, phis, again);
                 }
@@ -1004,6 +1038,21 @@ impl<'f, 'a> Func<'f, 'a> {
         self.depth -= 1;
     }
 
+    /// `'l: ` before a loop, if anything names it.
+    fn loop_label(&self, l: LabelId) -> String {
+        if self.named.contains(&l) {
+            format!("{}: ", self.label(l))
+        } else {
+            String::new()
+        }
+    }
+
+    /// A `break`/`continue` of `l` needs no label: `l` is the innermost loop, with no
+    /// labeled block in between (where Rust refuses an unlabeled one).
+    fn bare(&self, l: LabelId) -> bool {
+        self.enclosing.last() == Some(&l) && self.loops.contains(&l)
+    }
+
     fn label(&self, l: LabelId) -> String {
         if self.loops.contains(&l) {
             format!("'l{l}")
@@ -1018,7 +1067,7 @@ impl<'f, 'a> Func<'f, 'a> {
     fn stmt(&mut self, stmt: &Stmt, mode: &mut Mode) {
         let compound = matches!(
             stmt,
-            Stmt::If(..) | Stmt::Block(..) | Stmt::Loop(..) | Stmt::Match(..)
+            Stmt::If(..) | Stmt::Block(..) | Stmt::Loop(..) | Stmt::For(..) | Stmt::Match(..)
         );
         if !compound {
             return self.stmt_inner(stmt, mode);
@@ -1033,7 +1082,7 @@ impl<'f, 'a> Func<'f, 'a> {
                 uniform = false;
             }
         });
-        if !uniform && matches!(stmt, Stmt::Loop(..)) {
+        if !uniform && matches!(stmt, Stmt::Loop(..) | Stmt::For(..)) {
             *mode = Mode::Unknown;
         }
         self.stmt_inner(stmt, mode);
@@ -1134,24 +1183,45 @@ impl<'f, 'a> Func<'f, 'a> {
             }
             Stmt::Block(l, body) => {
                 let label = self.label(*l);
+                self.enclosing.push(*l);
                 self.nested(&format!("{label}: {{"), body, mode);
+                self.enclosing.pop();
                 self.line("}");
             }
             Stmt::Loop(l, body) => {
-                let open = if tidy_mentions(body, *l) {
-                    format!("{}: loop {{", self.label(*l))
-                } else {
-                    "loop {".to_string()
-                };
+                let open = format!("{}loop {{", self.loop_label(*l));
+                self.enclosing.push(*l);
                 self.nested(&open, body, mode);
+                self.enclosing.pop();
+                self.line("}");
+            }
+            Stmt::For(l, v, counted, body) => {
+                let ty = self.file.vars[*v].ty;
+                self.var_rt.insert(*v, wasm_rt(ty));
+                let counter = if self.read_vars.contains(v) {
+                    self.name(Binding::Var(*v))
+                } else {
+                    "_".to_string()
+                };
+                let range = range_text(counted, ty, counter == "_");
+                let open = format!("{}for {counter} in {range} {{", self.loop_label(*l));
+                self.enclosing.push(*l);
+                self.nested(&open, body, mode);
+                self.enclosing.pop();
                 self.line("}");
             }
             Stmt::Break(l) => {
-                let line = format!("break {};", self.label(*l));
+                let line = match self.bare(*l) {
+                    true => "break;".to_string(),
+                    false => format!("break {};", self.label(*l)),
+                };
                 self.line(&line);
             }
             Stmt::Continue(l) => {
-                let line = format!("continue {};", self.label(*l));
+                let line = match self.bare(*l) {
+                    true => "continue;".to_string(),
+                    false => format!("continue {};", self.label(*l)),
+                };
                 self.line(&line);
             }
             Stmt::Return(values) => match values.first() {
@@ -2324,14 +2394,67 @@ fn key(stmts: &[Stmt]) -> usize {
     stmts.as_ptr() as usize
 }
 
-fn tidy_mentions(body: &[Stmt], label: LabelId) -> bool {
-    let mut found = false;
-    tidy::walk(body, &mut |s| {
-        if matches!(s, Stmt::Break(l) | Stmt::Continue(l) if *l == label) {
-            found = true;
+/// The labels a `break` or `continue` has to name: those that are not of the innermost
+/// loop around it, by the rule [`Func::bare`] prints with.
+fn named_labels(stmts: &[Stmt], enclosing: &mut Vec<LabelId>, named: &mut HashSet<LabelId>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Break(l) | Stmt::Continue(l) => {
+                // Blocks are named where they are opened; only loops can go without.
+                if enclosing.last() != Some(l) {
+                    named.insert(*l);
+                }
+            }
+            Stmt::Block(l, body) => {
+                named.insert(*l);
+                enclosing.push(*l);
+                named_labels(body, enclosing, named);
+                enclosing.pop();
+            }
+            Stmt::Loop(l, body) | Stmt::For(l, _, _, body) => {
+                enclosing.push(*l);
+                named_labels(body, enclosing, named);
+                enclosing.pop();
+            }
+            other => {
+                for child in other.children() {
+                    named_labels(child, enclosing, named);
+                }
+            }
         }
-    });
-    found
+    }
+}
+
+/// A counted loop's range: `a..b`, or reversed, or stepped. `anonymous` when the body
+/// never reads the counter, so only the trip count matters: `0..n`.
+fn range_text(c: &Counted, ty: Ty, anonymous: bool) -> String {
+    let suffix = if ty == Ty::I64 { "i64" } else { "" };
+    let num = |v: i64| format!("{}{suffix}", group_digits(&v.to_string()));
+    let (lo, hi) = if c.step > 0 {
+        (c.first, c.last)
+    } else {
+        (c.last, c.first)
+    };
+    if anonymous {
+        return format!("0..{}", num(c.trips()));
+    }
+    // Exclusive where the end fits the type, as ranges are usually written.
+    let max = if ty == Ty::I64 {
+        i64::MAX
+    } else {
+        i64::from(i32::MAX)
+    };
+    let span = if hi < max {
+        format!("{}..{}", num(lo), num(hi + 1))
+    } else {
+        format!("{}..={}", num(lo), num(hi))
+    };
+    match c.step {
+        1 => span,
+        -1 => format!("({span}).rev()"),
+        s if s > 0 => format!("({span}).step_by({s})"),
+        s => format!("({span}).rev().step_by({})", -s),
+    }
 }
 
 /// A host read is the zero-extended bits of its field: a narrow signed field reads as its

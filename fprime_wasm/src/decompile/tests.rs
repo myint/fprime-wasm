@@ -147,7 +147,7 @@ fn a_counted_loop_around_a_host_call_stays_a_loop() {
         1,
         "{body}"
     );
-    assert!(body.contains("loop {"), "{body}");
+    assert!(body.contains("for _ in 0..3 {"), "{body}");
 }
 
 #[test]
@@ -689,4 +689,170 @@ fn nested_counted_loops_do_not_unroll_without_bound() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// A loop around `rsleep(counter)`, the counter running `$start`, stepped by `$step`
+/// while `$cond` holds of the stepped value, then read after the loop if `$after`.
+fn counted(start: i32, step: i32, cond: &str, after: &str) -> String {
+    format!(
+        r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (import "fprime_v1" "exit" (func $exit (param i32)))
+  (memory 1)
+  (func (export "main") (local $i i32)
+    (local.set $i (i32.const {start}))
+    (loop $again
+      (call $rsleep (i64.extend_i32_u (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const {step})))
+      (br_if $again ({cond} (local.get $i))))
+    {after}))
+"#
+    )
+}
+
+#[test]
+fn a_counted_loop_whose_counter_is_read_is_a_range() {
+    let body = main_body(&counted(0, 1, "i32.ne (i32.const 3)", ""), None);
+    assert!(body.contains("for i in 0..3 {"), "{body}");
+    assert!(!body.contains("let mut"), "{body}");
+}
+
+#[test]
+fn a_counted_loop_down_is_a_reversed_range() {
+    let body = main_body(&counted(3, -1, "i32.ne (i32.const -1)", ""), None);
+    assert!(body.contains("for i in (0..4).rev() {"), "{body}");
+}
+
+#[test]
+fn a_counted_loop_by_twos_is_a_stepped_range() {
+    let body = main_body(&counted(0, 2, "i32.gt_u (i32.const 10)", ""), None);
+    assert!(body.contains("for i in (0..9).step_by(2) {"), "{body}");
+}
+
+#[test]
+fn a_counter_read_after_its_loop_stays_a_loop() {
+    let wat = counted(0, 1, "i32.ne (i32.const 3)", "(call $exit (local.get $i))");
+    let body = main_body(&wat, None);
+    assert!(!body.contains("for "), "{body}");
+    assert!(body.contains("loop {"), "{body}");
+}
+
+#[test]
+fn a_counter_that_does_not_step_evenly_stays_a_loop() {
+    // Doubling: 1, 2, 4, 8.
+    let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $i i32)
+    (local.set $i (i32.const 1))
+    (loop $again
+      (call $rsleep (i64.extend_i32_u (local.get $i)))
+      (local.set $i (i32.shl (local.get $i) (i32.const 1)))
+      (br_if $again (i32.lt_u (local.get $i) (i32.const 16))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(!body.contains("for "), "{body}");
+}
+
+#[test]
+fn a_loop_tested_at_the_bottom_breaks_where_the_test_fails() {
+    // A counter stepped until a command succeeds: not counted, since the status is not
+    // the counter's.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $i i32)
+    (loop $again
+      (call $rsleep (i64.extend_i32_u (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $again (call $cmd (i32.const 16) (i32.const 4)))))
+  (data (i32.const 16) "\01\00\00\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("    loop {\n"), "{body}");
+    assert!(body.contains("break;"), "{body}");
+    assert!(!body.contains("continue"), "{body}");
+    assert!(!body.contains("'l"), "{body}");
+}
+
+#[test]
+fn leaving_a_block_that_a_loop_ends_is_leaving_the_loop() {
+    // `while CMD_NO_OP() == Ok { rsleep }`, as a block around a loop that breaks out of it.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (block $done
+      (loop $again
+        (br_if $done (call $cmd (i32.const 16) (i32.const 4)))
+        (call $rsleep (i64.const 100))
+        (br $again)))
+    (call $rsleep (i64.const 7)))
+  (data (i32.const 16) "\01\00\00\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("break;"), "{body}");
+    assert!(!body.contains("'b"), "{body}");
+    assert!(!body.contains("'l"), "{body}");
+}
+
+#[test]
+fn a_loop_whose_body_binds_what_is_read_after_it_stays_a_loop() {
+    // As a `for`, `response` would be possibly-uninitialised after it: Rust holds that a
+    // `for` may not run, where the module's loop always runs once.
+    let wat = r#"(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "exit" (func $exit (param i32)))
+  (memory 1)
+  (func (export "main") (local $i i32) (local $s i32)
+    (local.set $i (i32.const 0))
+    (loop $again
+      (local.set $s (call $cmd (i32.const 16) (i32.const 4)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $again (i32.ne (local.get $i) (i32.const 3))))
+    (call $exit (local.get $s)))
+  (data (i32.const 16) "\01\00\00\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(!body.contains("for "), "{body}");
+}
+
+#[test]
+fn a_counter_whose_span_overflows_stays_a_loop() {
+    // From -2^62 by 2^62 until it wraps to i64::MIN: `last - first` does not fit.
+    let wat = r#"(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $i i64)
+    (local.set $i (i64.const -4611686018427387904))
+    (loop $again
+      (call $rsleep (i64.const 5))
+      (local.set $i (i64.add (local.get $i) (i64.const 4611686018427387904)))
+      (br_if $again (i64.ne (i64.const -9223372036854775808) (local.get $i))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(!body.contains("for "), "{body}");
+}
+
+#[test]
+fn a_step_wider_than_a_wasm32_usize_stays_a_loop() {
+    // `step_by` takes a `usize`, which a step of 2^32 does not fit on the target.
+    let wat = r#"(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $i i64)
+    (local.set $i (i64.const 0))
+    (loop $again
+      (call $rsleep (local.get $i))
+      (local.set $i (i64.add (local.get $i) (i64.const 4294967296)))
+      (br_if $again (i64.ne (i64.const 17179869184) (local.get $i))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(!body.contains("step_by"), "{body}");
 }

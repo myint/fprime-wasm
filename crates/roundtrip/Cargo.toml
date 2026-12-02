@@ -272,6 +272,27 @@ test = false
 bench = false
 
 [[bin]]
+name = "rt_loop_range"
+path = "src/bin/loop_range.rs"
+required-features = ["wasm"]
+test = false
+bench = false
+
+[[bin]]
+name = "rt_loop_retry"
+path = "src/bin/loop_retry.rs"
+required-features = ["wasm"]
+test = false
+bench = false
+
+[[bin]]
+name = "rt_loop_while"
+path = "src/bin/loop_while.rs"
+required-features = ["wasm"]
+test = false
+bench = false
+
+[[bin]]
 name = "rt_mixed_max"
 path = "src/bin/mixed_max.rs"
 required-features = ["wasm"]

@@ -162,8 +162,11 @@ What does not come back:
 * Names. A value read from a channel or parameter is named after it; everything
   else is `t0`, `v0`, and so on.
 * Structure the compiler removed. Helper functions are inlined, `if`s may be
-  reordered, a loop with a fixed trip count comes back unrolled, and struct
-  literals list their fields in wire order.
+  reordered, and struct literals list their fields in wire order. A loop over a
+  range whose counter nothing else touches comes back as a `for` over the values
+  the counter takes (`for _ in 0..5` may have been `for _ in 1..=5`); a loop that
+  makes no host calls, like the library's copy loops, comes back unrolled; any
+  other loop is a `loop` with `break`s.
 * A serial port's type, beyond what its width and the library's checks show: an
   integer of that width, a `String<N>`, or otherwise `[u8; N]`.
 * Messages formatted at run time (`print_message!`), and anything else the
