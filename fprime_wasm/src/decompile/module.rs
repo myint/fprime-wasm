@@ -418,7 +418,12 @@ pub fn read(bytes: &[u8]) -> Result<Module> {
                             .context("a data segment's offset is not a constant")?
                             as u32;
                         for (i, byte) in data.data.iter().enumerate() {
-                            module.data.insert(base + i as u32, *byte);
+                            // Past 4 GiB the module does not instantiate.
+                            let address = u32::try_from(i)
+                                .ok()
+                                .and_then(|i| base.checked_add(i))
+                                .context("a data segment runs past the end of memory")?;
+                            module.data.insert(address, *byte);
                         }
                     }
                 }

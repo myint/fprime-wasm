@@ -1129,3 +1129,239 @@ fn a_select_arm_that_starts_with_a_block_is_parenthesised() {
     let body = main_body(wat, None);
     assert!(body.contains("{ (unsafe { GLOBAL_0 }"), "{body}");
 }
+
+#[test]
+fn a_byte_swap_of_bare_literals_names_its_type() {
+    // A send of a value chosen between constants, stored little-endian: the wire value is
+    // their byte swap, and `(if c { 4_294_967_295 } else { 7 }).swap_bytes()` does not
+    // compile. Found by the differential fuzzer (seed 82589).
+    let wat = r#"
+(module
+  (import "fprime_v1" "tlm" (func $tlm (param i64 i32 i32 i32 i32) (result i32)))
+  (import "fprime_v1" "panic" (func $panic (param i32)))
+  (import "fprime_v1" "serial_send" (func $send (param i32 i32 i32)))
+  (memory 1)
+  (func (export "main") (local $v i32)
+    (if (call $tlm (i64.const 16777216) (i32.const 100) (i32.const 11) (i32.const 200) (i32.const 4))
+      (then (call $panic (i32.const 3)) (unreachable)))
+    (local.set $v
+      (select (i32.const -1) (i32.const 7) (i32.gt_u (i32.load (i32.const 200)) (i32.const 5))))
+    (i32.store (i32.const 400) (local.get $v))
+    (call $send (i32.const 0) (i32.const 400) (i32.const 4))))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("u32::swap_bytes(if "), "{body}");
+    assert!(!body.contains("}.swap_bytes()"), "{body}");
+}
+
+#[test]
+fn a_load_through_a_merged_stack_pointer_reads_only_its_frame() {
+    // A load through one of two stack slots, chosen at run time, cannot read a static
+    // buffer: the scratch store there is dead. Kept, it wrote over whatever the
+    // recompiled module put at that address (a command's bytes), found by
+    // `decompile_diff` (seed 66404).
+    let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (global $sp (mut i32) (i32.const 1024))
+  (func (export "main") (local $p i32)
+    (if (i32.load (i32.const 70000))
+      (then (local.set $p (i32.sub (global.get $sp) (i32.const 16))))
+      (else (local.set $p (i32.sub (global.get $sp) (i32.const 8)))))
+    (i32.store (i32.const 2000) (i32.const 77))
+    (call $rsleep (i64.extend_i32_u (i32.load (local.get $p))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(body.contains("rsleep("), "{body}");
+    assert!(!body.contains("2000"), "{body}");
+}
+
+#[test]
+fn a_load_of_bytes_two_branches_wrote_takes_each_branchs_value() {
+    // Each branch reads a different channel into one static buffer; LLVM checks the
+    // time's base once, after they meet. Left a raw load of the buffer's address, the
+    // recompiled module read whatever it keeps there, and panicked: found by
+    // `decompile_diff` (seeds 95517, 101766).
+    let wat = r#"
+(module
+  (import "fprime_v1" "tlm" (func $tlm (param i64 i32 i32 i32 i32) (result i32)))
+  (import "fprime_v1" "panic" (func $panic (param i32)))
+  (memory 1)
+  (func (export "main")
+    (if (i32.load (i32.const 70000))
+      (then (drop (call $tlm (i64.const 16777216) (i32.const 100) (i32.const 11) (i32.const 200) (i32.const 4))))
+      (else (drop (call $tlm (i64.const 268455948) (i32.const 100) (i32.const 11) (i32.const 200) (i32.const 4)))))
+    (if (i32.ge_u (i32.load16_u (i32.const 100)) (i32.const 4))
+      (then (call $panic (i32.const 6)) (unreachable)))))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(!body.contains("__load::<u16>(100)"), "{body}");
+    assert!(body.contains("PanicCode::InvalidEnum"), "{body}");
+}
+
+#[test]
+fn a_command_chosen_by_nested_selects_is_sent_per_arm() {
+    // `if a || b || c { X } else { Y }` compiles to selects of selects on the command's
+    // address: found by `decompile_diff` (seed 122939), where the call was left raw.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main")
+    (drop (call $cmd
+      (select
+        (i32.const 16)
+        (select (i32.const 32) (i32.const 16) (i32.load (i32.const 70004)))
+        (i32.load (i32.const 70000)))
+      (i32.const 8))))
+  (data (i32.const 16) "\00\00\0a\10\00\00\00\00")
+  (data (i32.const 32) "\00\00\0a\10\00\00\00\02"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert_eq!(
+        body.matches("Ref.dpDemo.SelectColor(RED)").count(),
+        2,
+        "{body}"
+    );
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+    assert!(!body.contains("cmd("), "{body}");
+}
+
+#[test]
+fn a_command_on_a_merge_of_merges_is_sent_per_address() {
+    // One path sets the pointer to another merge's pointer, whose paths repeat an
+    // address: no path-by-path way back, but the pointer is one of two addresses. Found
+    // by `decompile_diff` (seed 146760), where the call was left raw.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main") (local $p i32) (local $q i32)
+    (if (i32.load (i32.const 70000))
+      (then (local.set $p (i32.const 16)))
+      (else
+        (if (i32.load (i32.const 70004))
+          (then (local.set $q (i32.const 32)))
+          (else (local.set $q (i32.const 16))))
+        (local.set $p (local.get $q))))
+    (drop (call $cmd (local.get $p) (i32.const 8))))
+  (data (i32.const 16) "\00\00\0a\10\00\00\00\00")
+  (data (i32.const 32) "\00\00\0a\10\00\00\00\02"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(body.contains("Ref.dpDemo.SelectColor(RED)"), "{body}");
+    assert!(body.contains("Ref.dpDemo.SelectColor(BLUE)"), "{body}");
+    assert!(!body.contains("cmd("), "{body}");
+}
+
+#[test]
+fn a_string_length_check_against_the_largest_u32_does_not_overflow() {
+    // `len > u32::MAX` then panic 7: the bound plus the length prefix overflowed. Found by
+    // `decompile_fuzz` (bytes:39848098).
+    let wat = r#"
+(module
+  (import "fprime_v1" "serial_recv" (func $recv (param i32 i32 i32 i32 i32) (result i32)))
+  (import "fprime_v1" "panic" (func $panic (param i32)))
+  (memory 1)
+  (func (export "main") (local $v i32)
+    (drop (call $recv (i32.const 0) (i32.const 16) (i32.const 42) (i32.const 100) (i32.const 0)))
+    (local.set $v (i32.load16_u (i32.const 16)))
+    (if (i32.gt_u
+          (i32.and
+            (i32.or (i32.shl (local.get $v) (i32.const 8)) (i32.shr_u (local.get $v) (i32.const 8)))
+            (i32.const 65535))
+          (i32.const -1))
+      (then (call $panic (i32.const 7)) (unreachable)))))
+"#;
+    decompiled(wat, None).expect("decompiles");
+}
+
+#[test]
+fn a_data_segment_past_4_gib_is_an_error() {
+    // Found by `decompile_fuzz` (bytes:23215017): the address overflowed.
+    let wat = r#"
+(module
+  (memory 1)
+  (func (export "main"))
+  (data (i32.const -1) "ab"))
+"#;
+    let err = decompiled(wat, None).expect_err("does not instantiate");
+    assert!(err.to_string().contains("past the end of memory"), "{err}");
+}
+
+#[test]
+fn a_merge_in_main_says_nothing_about_another_functions_memory() {
+    // `main` merges two values of one byte, then calls `$f`, which is recursive and so
+    // decompiled on its own. `$f` starts on unknown memory, forgets twice (its own calls),
+    // and reads the byte: once the count of forgets matched `main`'s merge, and the read
+    // became a variable assigned on `main`'s paths, out of scope in `$f`. Found in review.
+    let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func $f
+    (call $f)
+    (call $f)
+    (call $rsleep (i64.extend_i32_u (i32.load8_u (i32.const 100)))))
+  (func (export "main")
+    (if (i32.load (i32.const 70000))
+      (then (i32.store8 (i32.const 100) (i32.const 1)))
+      (else (i32.store8 (i32.const 100) (i32.const 2))))
+    (call $f)))
+"#;
+    let out = decompiled(wat, None).expect("decompiles");
+    let f = &out[out.find("fn f").expect("`$f` is decompiled")..];
+    assert!(f.contains("__load::<u8>(100)"), "{out}");
+}
+
+#[test]
+fn a_path_that_left_before_the_last_merge_does_not_take_its_values() {
+    // The early-return branch merges its own two values of the byte; the path that reads
+    // it never went through that merge, though its memory had forgotten as often. Found in
+    // review.
+    let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (if (i32.load (i32.const 70000))
+      (then (i32.store8 (i32.const 100) (i32.const 1)))
+      (else (i32.store8 (i32.const 100) (i32.const 2))))
+    (if (i32.load (i32.const 70004))
+      (then
+        (if (i32.load (i32.const 70008))
+          (then (i32.store8 (i32.const 100) (i32.const 3)))
+          (else (i32.store8 (i32.const 100) (i32.const 4))))
+        (call $rsleep (i64.const 9))
+        (return)))
+    (call $rsleep (i64.extend_i32_u (i32.load8_u (i32.const 100))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(!body.contains("= 3;"), "{body}");
+    assert!(!body.contains("= 4;"), "{body}");
+}
+
+#[test]
+fn a_merge_before_a_loop_does_not_speak_for_later_iterations() {
+    // The byte is merged before the loop and merged again inside it, so it is unknown at
+    // the head either way and the loop looks stable. Read at the top of the body, it was
+    // the value from before the loop on every iteration. Found in review.
+    let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (if (i32.load (i32.const 70000))
+      (then (i32.store8 (i32.const 100) (i32.const 1)))
+      (else (i32.store8 (i32.const 100) (i32.const 2))))
+    (loop $l
+      (call $rsleep (i64.extend_i32_u (i32.load8_u (i32.const 100))))
+      (if (i32.load (i32.const 70004))
+        (then (i32.store8 (i32.const 100) (i32.const 3)))
+        (else (i32.store8 (i32.const 100) (i32.const 4))))
+      (br_if $l (i32.load (i32.const 70008))))))
+"#;
+    let body = main_body(wat, None);
+    assert!(body.contains("__load::<u8>(100)"), "{body}");
+}

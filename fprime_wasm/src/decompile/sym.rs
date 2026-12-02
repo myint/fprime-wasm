@@ -9,6 +9,7 @@
 //! [`Sym::Bswap`] — whatever instructions computed it.
 
 use super::module::{BinOp, Ty, UnOp};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 pub type S = Rc<Sym>;
@@ -400,13 +401,44 @@ fn low_bits(value: &Sym, depth: u32) -> Option<i64> {
     }
 }
 
+/// Structural equality, as `==` is, but in time linear in the nodes of `a` and `b`
+/// rather than in the trees they spell: a value reused (`x * x`, sixty deep) is a small
+/// DAG and an enormous tree, which `==` walks in full. Pairs already found equal are not
+/// compared again.
+pub fn equal(a: &S, b: &S) -> bool {
+    fn go(a: &S, b: &S, seen: &mut HashSet<(*const Sym, *const Sym)>) -> bool {
+        if Rc::ptr_eq(a, b) || seen.contains(&(Rc::as_ptr(a), Rc::as_ptr(b))) {
+            return true;
+        }
+        let same = match (&**a, &**b) {
+            (Sym::Un(t, op, x), Sym::Un(u, oq, y)) => t == u && op == oq && go(x, y, seen),
+            (Sym::Bin(t, op, x1, x2), Sym::Bin(u, oq, y1, y2)) => {
+                t == u && op == oq && go(x1, y1, seen) && go(x2, y2, seen)
+            }
+            (Sym::Select(c, x1, x2), Sym::Select(d, y1, y2)) => {
+                go(c, d, seen) && go(x1, y1, seen) && go(x2, y2, seen)
+            }
+            (Sym::Bswap(t, n, x), Sym::Bswap(u, m, y)) => t == u && n == m && go(x, y, seen),
+            (Sym::Un(..) | Sym::Bin(..) | Sym::Select(..) | Sym::Bswap(..), _)
+            | (_, Sym::Un(..) | Sym::Bin(..) | Sym::Select(..) | Sym::Bswap(..)) => false,
+            // Leaves.
+            (x, y) => x == y,
+        };
+        if same {
+            seen.insert((Rc::as_ptr(a), Rc::as_ptr(b)));
+        }
+        same
+    }
+    Rc::ptr_eq(a, b) || go(a, b, &mut HashSet::new())
+}
+
 pub fn select(c: S, a: S, b: S) -> S {
     match c.as_i64() {
         Some(0) => return b,
         Some(_) => return a,
         None => {}
     }
-    if a == b {
+    if equal(&a, &b) {
         return a;
     }
     // `select(1, 0, c)` and `select(0, 1, c)` are the truth value itself.
@@ -615,6 +647,24 @@ type ByteSrc = Vec<(S, u32)>;
 const CONST_BYTE: u32 = u32::MAX;
 const VIEW_DEPTH: u32 = 24;
 
+/// Whether two byte sources are one value, cheaply: the same node, or equal leaves. A
+/// value LLVM rearranges is one node, read (from a local) at each use; a compound value
+/// built twice is only a missed simplification, where comparing it in full, even with
+/// [`equal`], made byte views too slow to finish on large modules.
+fn same(a: &S, b: &S) -> bool {
+    let leaf = |s: &S| {
+        !matches!(
+            **s,
+            Sym::Un(..) | Sym::Bin(..) | Sym::Select(..) | Sym::Bswap(..)
+        )
+    };
+    Rc::ptr_eq(a, b) || (leaf(a) && leaf(b) && a == b)
+}
+
+fn same_bytes(a: &ByteSrc, b: &ByteSrc) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((x, i), (y, j))| i == j && same(x, y))
+}
+
 fn const_byte(c: u8) -> ByteSrc {
     if c == 0 {
         vec![]
@@ -640,7 +690,10 @@ fn xor_bytes(a: &ByteSrc, b: &ByteSrc) -> Option<ByteSrc> {
     }
     let mut out = a.clone();
     for item in b {
-        if let Some(i) = out.iter().position(|x| x == item) {
+        if let Some(i) = out
+            .iter()
+            .position(|x| x.1 == item.1 && same(&x.0, &item.0))
+        {
             out.remove(i);
         } else {
             out.push(item.clone());
@@ -710,7 +763,7 @@ fn view(s: &S, depth: u32) -> Option<Vec<ByteSrc>> {
                             Some(const_byte(c | d))
                         } else if p.is_empty() {
                             Some(q.clone())
-                        } else if q.is_empty() || p == q {
+                        } else if q.is_empty() || same_bytes(p, q) {
                             Some(p.clone())
                         } else {
                             None
@@ -830,7 +883,7 @@ fn recognise(built: S) -> S {
             [] => map.push(None),
             [(_, CONST_BYTE)] => return built,
             [(s, i)] => {
-                if source.is_some_and(|known| known != s) {
+                if source.is_some_and(|known| !same(known, s)) {
                     return built;
                 }
                 source = Some(s);
@@ -842,7 +895,7 @@ fn recognise(built: S) -> S {
     let Some(source) = source else {
         return int(built.ty(), 0);
     };
-    if **source == *built {
+    if Rc::ptr_eq(source, &built) {
         return built;
     }
 
@@ -958,6 +1011,31 @@ mod tests {
         // `sp << 33`: the low four bits of `-100 << 1` are 8; unmasked they would be 0.
         let shifted = Rc::new(Sym::Bin(Ty::I32, BinOp::Shl, sp, i32c(33)));
         assert_eq!(bin(Ty::I32, BinOp::And, shifted, i32c(15)), i32c(-200 & 15));
+    }
+
+    #[test]
+    fn equal_values_built_apart_compare_in_linear_time() {
+        // Two values built apart, each a chain of `x * x` sixty deep: small as shared
+        // nodes, 2^60 as trees. `==` walks the trees and never finishes; byte views hung
+        // that way on a wasm-smith module (`decompile_fuzz`, smith:21419922).
+        let x = var();
+        let chain = |last: S| {
+            let v = (0..60).fold(x.clone(), |v, _| {
+                Rc::new(Sym::Bin(Ty::I32, BinOp::Mul, v.clone(), v))
+            });
+            Rc::new(Sym::Bin(Ty::I32, BinOp::Add, v, last))
+        };
+        let (a, b) = (chain(i32c(1)), chain(i32c(1)));
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert!(equal(&a, &b));
+        assert!(!equal(&a, &chain(i32c(2))));
+        // Byte views compare compound sources by identity: `a ^ b` stays, and finishes.
+        bin(Ty::I32, BinOp::Xor, a.clone(), b.clone());
+        // One value read twice is one node: `a ^ a` is zero, byte by byte.
+        let doubled = Rc::new(Sym::Bin(Ty::I32, BinOp::Xor, a.clone(), a.clone()));
+        // (Compared as numbers: a failing `assert_eq!` would print the trees.)
+        assert_eq!(recognise(doubled).as_i64(), Some(0));
+        assert!(Rc::ptr_eq(&select(var(), a.clone(), b), &a));
     }
 
     #[test]

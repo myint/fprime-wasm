@@ -59,9 +59,28 @@ pub struct Memory {
     /// Where nothing has been written, absolute memory still holds the image — until
     /// something the decompiler cannot follow might have written anywhere.
     image: Option<Rc<Image>>,
-    /// How often something was forgotten: a byte set unknown, a frame or everything
-    /// wiped. What was known before a change in it may no longer hold.
-    pub forgets: u64,
+    /// Which memory this is, as far as forgetting goes: a fresh value from [`stamp`] each
+    /// time a byte is set unknown, a frame or everything is wiped, or paths merge. Two
+    /// memories with one stamp are the same memory since then, give or take bytes that
+    /// became known; a counter would not do, since memories that split before a merge
+    /// can count to the same number.
+    pub stamp: u64,
+}
+
+/// A value no memory has had as its stamp before.
+fn stamp() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Bytes are equal: as `==`, with a byte of a value compared by [`sym::equal`], which
+/// takes time linear in the value's nodes rather than exponential.
+fn same_byte(a: &Byte, b: &Byte) -> bool {
+    match (a, b) {
+        (Byte::Part(x, i), Byte::Part(y, j)) => i == j && sym::equal(x, y),
+        _ => a == b,
+    }
 }
 
 impl Memory {
@@ -69,7 +88,7 @@ impl Memory {
         Memory {
             bytes: BTreeMap::new(),
             image,
-            forgets: 0,
+            stamp: stamp(),
         }
     }
 
@@ -91,7 +110,7 @@ impl Memory {
 
     pub fn set(&mut self, addr: Addr, byte: Byte) {
         if byte == Byte::Unknown {
-            self.forgets += 1;
+            self.stamp = stamp();
         }
         self.bytes.insert(addr, byte);
     }
@@ -100,16 +119,22 @@ impl Memory {
         (0..len).map(|i| self.get(addr.add(i))).collect()
     }
 
+    /// Take a fresh stamp: this memory is where paths meet (a loop head, which the back
+    /// edges reach), not the memory of any one path before.
+    pub fn restamp(&mut self) {
+        self.stamp = stamp();
+    }
+
     /// Forget everything: something wrote memory the decompiler cannot see.
     pub fn wipe(&mut self) {
-        self.forgets += 1;
+        self.stamp = stamp();
         self.bytes.clear();
         self.image = None;
     }
 
     /// Forget one frame: something wrote it at an offset the decompiler cannot follow.
     pub fn forget_frame(&mut self, frame: u32) {
-        self.forgets += 1;
+        self.stamp = stamp();
         self.bytes
             .retain(|addr, _| !matches!(addr, Addr::Frame(f, _) if *f == frame));
     }
@@ -126,7 +151,7 @@ impl Memory {
         keys.dedup();
         let mut out: Vec<Addr> = keys
             .into_iter()
-            .filter(|k| self.get(*k) != other.get(*k))
+            .filter(|k| !same_byte(&self.get(*k), &other.get(*k)))
             .collect();
         if !same_image(&self.image, &other.image) {
             // Every untouched absolute byte now disagrees; recorded as a wipe of the image.
@@ -145,7 +170,7 @@ impl Memory {
         let mut merged = Memory {
             bytes: BTreeMap::new(),
             image,
-            forgets: 0,
+            stamp: stamp(),
         };
         let keys: Vec<Addr> = self
             .bytes
@@ -155,8 +180,11 @@ impl Memory {
             .collect();
         for key in keys {
             let (a, b) = (self.get(key), other.get(key));
-            merged.set(key, if a == b { a } else { Byte::Unknown });
+            let byte = if same_byte(&a, &b) { a } else { Byte::Unknown };
+            merged.set(key, byte);
         }
+        // Setting a byte unknown took a stamp of its own; any merge result is new memory.
+        merged.stamp = stamp();
         // Absolute bytes neither side wrote: if one side still has the image and the other
         // does not, they are unknown, which is the merged default already.
         merged
@@ -167,7 +195,7 @@ impl Memory {
         for addr in addrs {
             if *addr == Addr::Abs(u32::MAX) {
                 // Keep what was written explicitly, forget the image beneath it.
-                self.forgets += 1;
+                self.stamp = stamp();
                 self.image = None;
             } else {
                 self.set(*addr, Byte::Unknown);

@@ -205,6 +205,16 @@ fn rt_of(layout: &Layout) -> Rt {
     }
 }
 
+/// Whether `s` renders as bare literals only (a constant, or a choice between them), whose
+/// integer type Rust cannot infer for a method call on them.
+fn untyped(s: &Sym) -> bool {
+    match s {
+        Sym::I32(_) | Sym::I64(_) => true,
+        Sym::Select(_, a, b) => untyped(a) && untyped(b),
+        _ => false,
+    }
+}
+
 fn rt_text(rt: &Rt) -> String {
     match rt {
         Rt::Int(k) => layout::int_rust(*k).into(),
@@ -1922,11 +1932,13 @@ impl<'f, 'a> Func<'f, 'a> {
             Sym::Bswap(ty, n, a) => {
                 let kind = int_kind(*n, false);
                 let inner = self.expr(a, Some(&Rt::Int(kind)));
-                let swapped = R::new(
-                    format!("{}.swap_bytes()", inner.at(ATOM)),
-                    Rt::Int(kind),
-                    ATOM,
-                );
+                // A method call on bare literals does not compile: nothing fixes their type.
+                let text = if untyped(a) {
+                    format!("{}::swap_bytes({})", rt_text(&Rt::Int(kind)), inner.text)
+                } else {
+                    format!("{}.swap_bytes()", inner.at(ATOM))
+                };
+                let swapped = R::new(text, Rt::Int(kind), ATOM);
                 if *n == ty.bytes() {
                     swapped
                 } else {

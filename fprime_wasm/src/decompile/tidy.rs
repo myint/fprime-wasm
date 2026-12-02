@@ -6,6 +6,7 @@
 //! temporaries that only fed values the executor already folded.
 
 use super::ast::*;
+use super::module::{BinOp, Ty};
 use super::sym::{self, BufId, CallId, S, Sym, VarId};
 use std::collections::{HashMap, HashSet};
 
@@ -618,11 +619,15 @@ enum Span {
 }
 
 impl Span {
-    fn of(place: &Place, bytes: u32) -> Span {
+    /// A pointer known only to be into frame `f` (`frames` tells) may reach any of it.
+    fn of(place: &Place, bytes: u32, frames: &Frames) -> Span {
         match place {
             Place::Abs(a) => Span::Abs(*a, a.saturating_add(bytes)),
             Place::Frame(f, o) => Span::Frame(*f, *o, o.saturating_add(bytes as i32)),
-            Place::Dyn(..) => Span::Any,
+            Place::Dyn(p, _) => match frames.of(p, 0) {
+                Some(f) => Span::Frame(f, i32::MIN, i32::MAX),
+                None => Span::Any,
+            },
         }
     }
 
@@ -636,6 +641,56 @@ impl Span {
     }
 }
 
+/// Which frame a pointer points into, from the values the body binds its variables to:
+/// what `exec` knew when it kept the access in one frame, recovered after the fact.
+struct Frames {
+    /// Each variable bound only by `let`s and assignments, and the values they give it.
+    values: HashMap<VarId, Vec<S>>,
+}
+
+impl Frames {
+    fn new(body: &[Stmt]) -> Frames {
+        let mut values: HashMap<VarId, Vec<S>> = HashMap::new();
+        let mut opaque: HashSet<VarId> = HashSet::new();
+        walk(body, &mut |stmt| match stmt {
+            Stmt::Let(v, value) | Stmt::Assign(v, value) => {
+                values.entry(*v).or_default().push(value.clone())
+            }
+            Stmt::Load(v, ..) | Stmt::Intrinsic(Some(v), ..) | Stmt::For(_, v, ..) => {
+                opaque.insert(*v);
+            }
+            Stmt::Call(_, _, results) => opaque.extend(results.iter().copied()),
+            _ => {}
+        });
+        values.retain(|v, _| !opaque.contains(v));
+        Frames { values }
+    }
+
+    fn of(&self, pointer: &Sym, depth: u32) -> Option<u32> {
+        if depth > 8 {
+            return None;
+        }
+        match pointer {
+            Sym::Sp(f, _) => Some(*f),
+            Sym::Bin(Ty::I32, BinOp::Add | BinOp::Sub, x, c) if c.is_const() => {
+                self.of(x, depth + 1)
+            }
+            Sym::Select(_, a, b) => {
+                let f = self.of(a, depth + 1)?;
+                (self.of(b, depth + 1) == Some(f)).then_some(f)
+            }
+            Sym::Var(v, _) => {
+                let (first, rest) = self.values.get(v)?.split_first()?;
+                let f = self.of(first, depth + 1)?;
+                rest.iter()
+                    .all(|value| self.of(value, depth + 1) == Some(f))
+                    .then_some(f)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Liveness over variables and memory together: a load is live if its variable is read
 /// by something live, a store if a live load reads its bytes, and what a live statement
 /// reads is live in turn. Everything else is what the executor already folded.
@@ -643,6 +698,7 @@ fn dead_stores(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
     let mut live_vars: HashSet<VarId> = HashSet::new();
     let mut reads: Vec<Span> = Vec::new();
     let mut escaped: HashSet<u32> = HashSet::new();
+    let frames = Frames::new(body);
 
     fn note(s: &S, vars: &mut HashSet<VarId>, escaped: &mut HashSet<u32>) -> bool {
         let mut grew = false;
@@ -668,7 +724,7 @@ fn dead_stores(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
         {
             return true;
         }
-        let span = Span::of(place, bytes);
+        let span = Span::of(place, bytes, &frames);
         if let Span::Frame(f, ..) = span
             && escaped.contains(&f)
         {
@@ -684,7 +740,7 @@ fn dead_stores(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
                 grew |= note(value, &mut live_vars, &mut escaped);
             }
             Stmt::Load(v, place, kind) if live_vars.contains(v) => {
-                let span = Span::of(place, kind.bytes);
+                let span = Span::of(place, kind.bytes, &frames);
                 if !reads.contains(&span) {
                     reads.push(span);
                     grew = true;

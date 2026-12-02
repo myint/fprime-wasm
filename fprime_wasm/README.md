@@ -165,8 +165,9 @@ What does not come back:
   reordered, and struct literals list their fields in wire order. A loop over a
   range whose counter nothing else touches comes back as a `for` over the values
   the counter takes (`for _ in 0..5` may have been `for _ in 1..=5`); a loop that
-  makes no host calls, like the library's copy loops, comes back unrolled; any
-  other loop is a `loop` with `break`s.
+  makes no host calls, like the library's copy loops, comes back unrolled; a loop
+  that tests before its body is a `while`; any other loop is a `loop` with
+  `break`s.
 * A serial port's type, beyond what its width and the library's checks show: an
   integer of that width, a `String<N>`, or otherwise `[u8; N]`.
 * Messages formatted at run time (`print_message!`), and anything else the
@@ -175,6 +176,8 @@ What does not come back:
 
 Release builds decompile best, since that is where the constants have been
 folded. A `--debug` build comes back mostly as low-level code.
+
+[How the decompiler works](src/decompile/README.md), with worked examples.
 
 ## `sequencer.toml`
 

@@ -11,7 +11,7 @@
 use super::ast::*;
 use super::layout::{self, Layout};
 use super::memory::{self, Addr, Byte, Image, Memory};
-use super::module::{BinOp, Callee, FuncType, Instr, Module, Op, Ty, UnOp};
+use super::module::{BinOp, Callee, FuncType, Instr, LoadKind, Module, Op, Ty, UnOp};
 use super::sym::{self, BufId, CallId, S, Sym, VarId};
 use fprime_dictionary::Dictionary;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -162,9 +162,10 @@ struct Merge {
     id: usize,
     /// Host calls made before it.
     calls: usize,
-    /// [`Memory::forgets`] just after it: if that has moved, something since may have
-    /// overwritten what a path's memory says.
-    forgets: u64,
+    /// [`Memory::stamp`] of the merged memory: a state with another stamp is not this
+    /// merge's result, or has forgotten something since, so its paths' memories may not
+    /// say what it holds.
+    stamp: u64,
     paths: Vec<(EdgeId, Rc<Memory>)>,
 }
 
@@ -338,6 +339,9 @@ impl<'m> Exec<'m> {
         let frame = self.frame;
         self.frame += 1;
         self.unroll_fuel = UNROLL_FUEL;
+        // A merge in the last function decompiled says nothing about this one's memory.
+        self.ctx.last_merge = None;
+        self.ctx.merge_memories.clear();
 
         let mut params = Vec::new();
         let mut locals = Vec::new();
@@ -420,6 +424,35 @@ impl<'m> Exec<'m> {
     fn temp(&mut self, ty: Ty) -> (VarId, S) {
         let v = self.var(ty, VarKind::Temp);
         (v, Rc::new(Sym::Var(v, ty)))
+    }
+
+    /// Bytes the paths into the last merge disagreed on, which nothing has forgotten
+    /// since: on each path, what that path's memory held there, assigned to a variable at
+    /// the end of the path, as a merged stack value is. LLVM reads a value two branches
+    /// both wrote once, after they meet (a telemetry read's time, checked where the
+    /// branches that read different channels join).
+    fn merged_load(&mut self, addr: Addr, kind: LoadKind, st: &State) -> Option<S> {
+        let last = self.ctx.last_merge.as_ref()?;
+        if last.stamp != st.mem.stamp
+            || !st
+                .mem
+                .range(addr, kind.bytes)
+                .iter()
+                .all(|b| matches!(b, Byte::Unknown))
+        {
+            return None;
+        }
+        let values = last
+            .paths
+            .iter()
+            .map(|(_, memory)| memory.load(addr, kind))
+            .collect::<Option<Vec<S>>>()?;
+        let edges: Vec<EdgeId> = last.paths.iter().map(|(e, _)| *e).collect();
+        let var = self.var(kind.ty, VarKind::Phi);
+        for (edge, value) in edges.into_iter().zip(values) {
+            self.ctx.edges[edge].push(Stmt::Assign(var, value));
+        }
+        Some(Rc::new(Sym::Var(var, kind.ty)))
     }
 
     fn edge(&mut self) -> EdgeId {
@@ -549,7 +582,11 @@ impl<'m> Exec<'m> {
             Op::Load(kind, offset) => {
                 let pointer = self.pop(st);
                 let value = match Addr::of(&pointer, *offset) {
-                    Some(addr) => match st.mem.load(addr, *kind) {
+                    Some(addr) => match st
+                        .mem
+                        .load(addr, *kind)
+                        .or_else(|| self.merged_load(addr, *kind, st))
+                    {
                         Some(v) => v,
                         None => {
                             let (var, v) = self.temp(kind.ty);
@@ -850,7 +887,9 @@ impl<'m> Exec<'m> {
                 (data, SerialTy::of_size(size))
             }
             (BinOp::GtU | BinOp::LeU, Sym::Value(d, 0, 2))
-                if code == 7 && bufs[*d].role == BufRole::Data && k as u32 + 2 == bufs[*d].size =>
+                if code == 7
+                    && bufs[*d].role == BufRole::Data
+                    && (k as u32).checked_add(2) == Some(bufs[*d].size) =>
             {
                 (*d, SerialTy::Str(k as u32))
             }
@@ -1094,7 +1133,7 @@ impl<'m> Exec<'m> {
             self.ctx.last_merge = Some(Merge {
                 id: self.ctx.next_merge,
                 calls: self.ctx.calls.len(),
-                forgets: merged.mem.forgets,
+                stamp: merged.mem.stamp,
                 paths: incoming
                     .iter()
                     .zip(&memories)
@@ -1136,7 +1175,7 @@ impl<'m> Exec<'m> {
     }
 
     fn phi(&mut self, values: &[S], incoming: &[(State, EdgeId)]) -> S {
-        if values.iter().all(|v| *v == values[0]) {
+        if values.iter().all(|v| sym::equal(v, &values[0])) {
             return values[0].clone();
         }
         let ty = values[0].ty();
@@ -1240,6 +1279,9 @@ impl<'m> Exec<'m> {
             if last {
                 head.mem.wipe();
             }
+            // The head is where the back edges meet the entry: no merge before the loop
+            // speaks for its memory, even where the forgotten bytes were unknown already.
+            head.mem.restamp();
 
             let id = self.push_label(LabelKind::Loop, 0, rest.clone());
             let mut inner = Vec::new();
@@ -1251,12 +1293,12 @@ impl<'m> Exec<'m> {
             let mut stable = true;
             for (back, _) in &label.incoming {
                 for i in 0..head.locals.len() {
-                    if back.locals[i] != head.locals[i] && phi_locals.insert(i) {
+                    if !sym::equal(&back.locals[i], &head.locals[i]) && phi_locals.insert(i) {
                         stable = false;
                     }
                 }
                 for i in 0..head.globals.len() {
-                    if back.globals[i] != head.globals[i] && phi_globals.insert(i) {
+                    if !sym::equal(&back.globals[i], &head.globals[i]) && phi_globals.insert(i) {
                         stable = false;
                     }
                 }
@@ -1683,13 +1725,30 @@ impl<'m> Exec<'m> {
             bodies
         };
 
-        if let Sym::Select(c, a, b) = &**pointer {
+        if let Sym::Select(..) = &**pointer {
             let len = self.host_span(len)?;
             let values = extra
                 .iter()
                 .map(|s| s.as_i64())
                 .collect::<Option<Vec<i64>>>()?;
-            let kinds = [a, b]
+            // A choice between constant addresses, maybe nested (`a || b || c` choosing
+            // one of two commands): each address's command, in the order of the leaves.
+            fn leaves<'s>(p: &'s S, depth: u32, out: &mut Vec<&'s S>) -> Option<()> {
+                match &**p {
+                    Sym::Select(_, a, b) if depth < 8 => {
+                        leaves(a, depth + 1, out)?;
+                        leaves(b, depth + 1, out)
+                    }
+                    _ => {
+                        p.as_i64()?;
+                        out.push(p);
+                        Some(())
+                    }
+                }
+            }
+            let mut addresses = Vec::new();
+            leaves(pointer, 0, &mut addresses)?;
+            let kinds = addresses
                 .iter()
                 .map(|p| {
                     let bytes = st.mem.range(Addr::Abs(p.as_i64()? as u32), len);
@@ -1697,10 +1756,19 @@ impl<'m> Exec<'m> {
                 })
                 .collect::<Option<Vec<HostKind>>>()?;
             let var = self.var(Ty::I32, VarKind::Phi);
-            let mut bodies = status(self, kinds, var);
-            let otherwise = bodies.pop()?;
-            let then = bodies.pop()?;
-            out.push(Stmt::If(c.clone(), then, otherwise));
+            let mut bodies = status(self, kinds, var).into_iter();
+            // The leaves' bodies back into the shape of the choice.
+            fn nest(p: &S, bodies: &mut impl Iterator<Item = Vec<Stmt>>) -> Vec<Stmt> {
+                match &**p {
+                    Sym::Select(c, a, b) => {
+                        let then = nest(a, bodies);
+                        let otherwise = nest(b, bodies);
+                        vec![Stmt::If(c.clone(), then, otherwise)]
+                    }
+                    _ => bodies.next().unwrap_or_default(),
+                }
+            }
+            out.extend(nest(pointer, &mut bodies));
             return Some(Rc::new(Sym::Var(var, Ty::I32)));
         }
 
@@ -1769,7 +1837,7 @@ impl<'m> Exec<'m> {
         // end of that path, as the source had it, where its arguments are all in scope.
         if let Some(last) = self.ctx.last_merge.clone()
             && last.calls == self.ctx.calls.len()
-            && last.forgets == st.mem.forgets
+            && last.stamp == st.mem.stamp
             && merged.iter().all(|(_, p)| p.merge == last.id)
         {
             let kinds = last
@@ -1788,11 +1856,13 @@ impl<'m> Exec<'m> {
         }
 
         // Otherwise a `match` on a merge variable whose value tells the paths apart.
-        let (scrutinee, chosen) = merged.iter().find(|(_, p)| {
+        let Some((scrutinee, chosen)) = merged.iter().find(|(_, p)| {
             let tags: Vec<_> = p.paths.iter().map(|(v, _, _)| v.as_i64()).collect();
             tags.iter().all(Option::is_some)
                 && (0..tags.len()).all(|i| (0..i).all(|j| tags[i] != tags[j]))
-        })?;
+        }) else {
+            return self.per_address(pointer, len, st, out, extra, lift);
+        };
         let mut tags: Vec<u32> = chosen
             .paths
             .iter()
@@ -1808,6 +1878,81 @@ impl<'m> Exec<'m> {
         tags.pop();
         let arms = tags.into_iter().map(|t| vec![t]).zip(bodies).collect();
         out.push(Stmt::Match(scrutinee.clone(), arms, default));
+        Some(Rc::new(Sym::Var(var, Ty::I32)))
+    }
+
+    /// A host call on a pointer that is one of a few constant addresses, however many
+    /// merges deep (a variable assigned another merge's variable on one path): a `match`
+    /// on the pointer, each arm the call those bytes make. Memory here is memory at the
+    /// call, whichever address it is.
+    fn per_address(
+        &mut self,
+        pointer: &S,
+        len: &S,
+        st: &State,
+        out: &mut Vec<Stmt>,
+        extra: &[&S],
+        lift: &dyn Fn(&mut Self, &[Byte], &[i64]) -> Option<HostKind>,
+    ) -> Option<S> {
+        fn addresses(exec: &Exec<'_>, s: &S, depth: u32, out: &mut Vec<u32>) -> Option<()> {
+            if depth > 8 || out.len() > 16 {
+                return None;
+            }
+            match &**s {
+                Sym::Select(_, a, b) => {
+                    addresses(exec, a, depth + 1, out)?;
+                    addresses(exec, b, depth + 1, out)
+                }
+                Sym::Var(v, _) => exec
+                    .ctx
+                    .phi_values
+                    .get(v)?
+                    .paths
+                    .iter()
+                    .try_for_each(|(value, _, _)| addresses(exec, value, depth + 1, out)),
+                _ => {
+                    let a = u32::try_from(s.as_i64()?).ok()?;
+                    if !out.contains(&a) {
+                        out.push(a);
+                    }
+                    Some(())
+                }
+            }
+        }
+        if !matches!(**pointer, Sym::Var(..)) {
+            return None;
+        }
+        let len = self.host_span(len)?;
+        let values = extra
+            .iter()
+            .map(|s| s.as_i64())
+            .collect::<Option<Vec<i64>>>()?;
+        let mut tags = Vec::new();
+        addresses(self, pointer, 0, &mut tags)?;
+        if tags.len() < 2 {
+            return None;
+        }
+        let kinds = tags
+            .iter()
+            .map(|a| lift(self, &st.mem.range(Addr::Abs(*a), len), &values))
+            .collect::<Option<Vec<HostKind>>>()?;
+        let var = self.var(Ty::I32, VarKind::Phi);
+        let mut ids = Vec::new();
+        let mut bodies: Vec<Vec<Stmt>> = kinds
+            .into_iter()
+            .map(|kind| {
+                let mut body = Vec::new();
+                let id = self.new_call(kind, &mut body);
+                ids.push(id);
+                body.push(Stmt::Assign(var, Rc::new(Sym::Status(id))));
+                body
+            })
+            .collect();
+        self.ctx.merged_status.insert(var, ids);
+        let default = bodies.pop()?;
+        tags.pop();
+        let arms = tags.into_iter().map(|t| vec![t]).zip(bodies).collect();
+        out.push(Stmt::Match(pointer.clone(), arms, default));
         Some(Rc::new(Sym::Var(var, Ty::I32)))
     }
 
