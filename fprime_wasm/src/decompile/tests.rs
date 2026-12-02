@@ -1417,3 +1417,98 @@ fn an_if_that_only_returned_at_the_end_goes() {
     assert!(!source.contains("{\n            }"), "{source}");
     assert!(source.contains("rsleep(1);"), "{source}");
 }
+
+#[test]
+fn guards_that_end_main_are_one_if() {
+    // `if !a { return } if !b { return } x`, as `if a && b { x }`: `tidy` turns the guards
+    // into nested `if`s, and `render` joins them although the second command, written
+    // into its `if`, sits between.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (if (call $cmd (i32.const 16) (i32.const 13)) (then (return)))
+    (if (call $cmd (i32.const 16) (i32.const 13)) (then (return)))
+    (call $rsleep (i64.const 5)))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    let dp = "Ref.dpDemo.Dp(IMMEDIATE, 2, PROC_TYPE_NONE) == CmdResponse::Ok";
+    assert!(
+        body.contains(&format!(
+            "    if {dp} && {dp} {{\n        rsleep(5);\n    }}\n}}"
+        )),
+        "{body}"
+    );
+    assert!(!body.contains("return"), "{body}");
+}
+
+/// A `select` of 1 and 0 counts as a truth value but prints as an integer, so an `&&`
+/// with it is a bitwise `&`, which evaluates both sides.
+fn assert_no_bitwise_join(body: &str) {
+    assert!(!body.contains(" & ") && !body.contains(" | "), "{body}");
+}
+
+#[test]
+fn a_command_is_not_joined_into_a_bitwise_and() {
+    // From review: joined, the second command ran even when the first was accepted.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (if (call $cmd (i32.const 16) (i32.const 13))
+      (then (if (select (i32.const 1) (i32.const 0) (call $cmd (i32.const 16) (i32.const 13)))
+        (then (call $rsleep (i64.const 5)))))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert_no_bitwise_join(&body);
+    assert!(body.contains("rsleep(5);"), "{body}");
+}
+
+#[test]
+fn a_guarded_division_is_not_joined_into_a_bitwise_and() {
+    // From review: joined, `10 / b` ran (and trapped on 0) although `a` returned first.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func $f (param i32 i32)
+    (if (local.get 0) (then (return)))
+    (if (select (i32.const 1) (i32.const 0) (i32.div_u (i32.const 10) (local.get 1)))
+      (then (call $rsleep (i64.const 5)))))
+  (func (export "main")
+    (call $f (call $cmd (i32.const 16) (i32.const 13)) (call $cmd (i32.const 16) (i32.const 13))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let source = decompiled(wat, Some(&dictionary())).expect("decompiles");
+    assert_no_bitwise_join(&source[source.find("pub fn main").expect("main")..]);
+    assert!(source.contains("rsleep(5);"), "{source}");
+}
+
+#[test]
+fn a_nested_division_is_not_joined_into_a_bitwise_and() {
+    // `simplify`'s `if a { if b { x } }`: joined, `10 / b` ran even when `a` was false.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func $f (param i32 i32)
+    (if (local.get 0)
+      (then (if (select (i32.const 1) (i32.const 0) (i32.div_u (i32.const 10) (local.get 1)))
+        (then (call $rsleep (i64.const 5))))))
+    (call $rsleep (i64.const 6)))
+  (func (export "main")
+    (call $f (call $cmd (i32.const 16) (i32.const 13)) (call $cmd (i32.const 16) (i32.const 13))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let source = decompiled(wat, Some(&dictionary())).expect("decompiles");
+    assert_no_bitwise_join(&source[source.find("pub fn main").expect("main")..]);
+    assert!(source.contains("rsleep(5);"), "{source}");
+}

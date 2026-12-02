@@ -102,6 +102,37 @@ fn tail_returns(stmts: &mut Vec<Stmt>) {
         }
         _ => {}
     }
+    tail_guards(stmts);
+}
+
+/// In `stmts` that end the function, `if c { …; return } rest` is
+/// `if c { … } else { rest }`, as [`hoist_else`] does for a `break`; and
+/// `if c { return } rest` is `if !c { rest }`, joined by `&&` to an `if` that is all of
+/// `rest`.
+fn tail_guards(stmts: &mut Vec<Stmt>) {
+    for i in (0..stmts.len().saturating_sub(1)).rev() {
+        let Stmt::If(_, then, els) = &stmts[i] else {
+            continue;
+        };
+        if !els.is_empty() || !matches!(then.last(), Some(Stmt::Return(r)) if r.is_empty()) {
+            continue;
+        }
+        let rest: Vec<Stmt> = stmts.drain(i + 1..).collect();
+        let Some(Stmt::If(c, mut then, _)) = stmts.pop() else {
+            unreachable!("checked above")
+        };
+        then.pop();
+        stmts.push(if !then.is_empty() {
+            Stmt::If(c, then, rest)
+        } else if let [Stmt::If(c2, inner, e2)] = rest.as_slice()
+            && e2.is_empty()
+            && let Some(both) = sym::and_then(sym::eqz(c.clone()), c2.clone())
+        {
+            Stmt::If(both, inner.clone(), vec![])
+        } else {
+            Stmt::If(sym::eqz(c), rest, vec![])
+        });
+    }
 }
 
 /// Every `break 'from` in `stmts` as `return;`.
@@ -553,14 +584,9 @@ fn simplify(body: &mut Vec<Stmt>) {
                 } else if b.is_empty()
                     && let [Stmt::If(c2, inner, e2)] = a.as_slice()
                     && e2.is_empty()
+                    && let Some(both) = sym::and_then(c.clone(), c2.clone())
                 {
                     // `if a { if b { x } }` is `if a && b { x }`.
-                    let both = sym::bin(
-                        super::module::Ty::I32,
-                        super::module::BinOp::And,
-                        sym::truthy(c),
-                        sym::truthy(c2.clone()),
-                    );
                     out.push(Stmt::If(both, inner.clone(), vec![]));
                 } else {
                     out.push(Stmt::If(c, a, b));

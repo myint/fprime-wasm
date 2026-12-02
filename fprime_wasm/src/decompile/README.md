@@ -120,7 +120,8 @@ is faithful but unreadable. `tidy.rs` rewrites it into code a person would write
   prepared for `render` to print as `while c { body }`.
 * Breaks are re-aimed at the loop when that is equivalent. A `return` from a final
   loop becomes a `break`. A block that ends the function goes: a `break` out of it is
-  a `return`.
+  a `return`. At the end of the function, `if c { return } rest` is `if !c { rest }`,
+  and consecutive guards join with `&&`.
 
 ### 4. `render`: print Rust
 

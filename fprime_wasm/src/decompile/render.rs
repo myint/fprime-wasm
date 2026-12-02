@@ -1221,6 +1221,28 @@ impl<'f, 'a> Func<'f, 'a> {
                 self.line(&line);
             }
             Stmt::Host(c) => self.host(*c, mode),
+            // `if a { if b { x } }` where `b` reads a call written into it, which `tidy`
+            // could not join because the call sits between them: `if a && b { x }`. The
+            // call runs only when `a` holds, either way, as long as that is a real `&&`
+            // ([`super::sym::and_then`]). Not where the call needs `set_fail_mode`, which
+            // cannot go in the condition.
+            Stmt::If(c, then, els)
+                if els.is_empty()
+                    && let [Stmt::Host(call), Stmt::If(c2, inner, e2)] = then.as_slice()
+                    && e2.is_empty()
+                    && self.inlined.contains(call)
+                    && self.modes.get(call).is_none_or(|m| m == mode)
+                    && let Some(both) = super::sym::and_then(c.clone(), c2.clone()) =>
+            {
+                self.inline(*call);
+                let cond = self.cond(&both);
+                self.line(&format!("if {cond} {{"));
+                self.depth += 1;
+                self.declare_hoisted(then);
+                self.block(inner, mode);
+                self.depth -= 1;
+                self.line("}");
+            }
             Stmt::If(c, then, els) => {
                 // `if !c { a } else { b }` reads better the right way round.
                 let (cond, then, els) = if !els.is_empty()

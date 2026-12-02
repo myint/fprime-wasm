@@ -184,6 +184,25 @@ pub fn truthy(value: S) -> S {
     eqz(eqz(value))
 }
 
+/// `a && b`, if both print as Rust `bool`s: only then is the `And` printed as `&&`,
+/// which skips `b` when `a` is false. [`is_bool`] also admits a `select` of 0 and 1,
+/// which prints as an integer, and an `And` of that is a bitwise `&` that evaluates
+/// both sides.
+pub fn and_then(a: S, b: S) -> Option<S> {
+    let (a, b) = (truthy(a), truthy(b));
+    (prints_bool(&a) && prints_bool(&b)).then(|| bin(Ty::I32, BinOp::And, a, b))
+}
+
+/// Whether `value` prints as a Rust `bool`: a comparison, a `!`, or those joined.
+fn prints_bool(value: &Sym) -> bool {
+    match value {
+        Sym::Bin(_, op, ..) if op.is_compare() => true,
+        Sym::Un(_, UnOp::Eqz, ..) => true,
+        Sym::Bin(_, BinOp::And | BinOp::Or | BinOp::Xor, a, b) => prints_bool(a) && prints_bool(b),
+        _ => false,
+    }
+}
+
 /// Whether `value` is known to be 0 or 1.
 pub fn is_bool(value: &Sym) -> bool {
     match value {

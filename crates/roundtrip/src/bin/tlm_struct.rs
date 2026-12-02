@@ -9,8 +9,7 @@ use roundtrip::*;
 
 #[fprime_main]
 pub fn main() {
-    if Ref.typeDemo.ScalarStructCh().0.u32 == 0 {
-        return;
+    if Ref.typeDemo.ScalarStructCh().0.u32 != 0 {
+        CdhCore.cmdDisp.CMD_NO_OP();
     }
-    CdhCore.cmdDisp.CMD_NO_OP();
 }

@@ -29,10 +29,8 @@ pub fn main() {
         choiceAsMemberArray: [2, 3],
     });
     let (events_dropped, _) = CdhCore.events.EventsDropped();
-    if events_dropped > 2 {
-        if Ref.recvBuffComp.parameter1() != 0 {
-            CdhCore.cmdDisp.CMD_NO_OP_STRING("dropped");
-        }
+    if events_dropped > 2 && Ref.recvBuffComp.parameter1() != 0 {
+        CdhCore.cmdDisp.CMD_NO_OP_STRING("dropped");
     }
     Ref.dpDemo
         .Dp(IMMEDIATE, events_dropped as u32, PROC_TYPE_NONE);
