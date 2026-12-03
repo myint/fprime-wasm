@@ -396,11 +396,13 @@ impl Scratch {
             std::fs::remove_dir_all(&bins)?;
         }
         // A module left from a previous round would stand in for one that failed to build.
-        let modules = dir.join("target/wasm32v1-none/release");
-        if let Ok(entries) = std::fs::read_dir(&modules) {
-            for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "wasm") {
-                    std::fs::remove_file(entry.path())?;
+        for target in ["target", "target-stack"] {
+            let modules = dir.join(target).join("wasm32v1-none/release");
+            if let Ok(entries) = std::fs::read_dir(&modules) {
+                for entry in entries.flatten() {
+                    if entry.path().extension().is_some_and(|e| e == "wasm") {
+                        std::fs::remove_file(entry.path())?;
+                    }
                 }
             }
         }
@@ -464,6 +466,41 @@ impl Scratch {
             .arg(self.dir.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", self.dir.join("target"))
             .output()?;
+        Ok(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// Where [`Scratch::build_with_stack`] leaves the module of bin `name`.
+    pub fn module_with_stack(&self, name: &str) -> PathBuf {
+        self.dir
+            .join("target-stack/wasm32v1-none/release")
+            .join(format!("{name}.wasm"))
+    }
+
+    /// Build `bins` again with a guest stack of `bytes`, into a target directory of their
+    /// own. The flag goes after the repository's `-zstack-size`, so it is the one the
+    /// linker keeps.
+    pub fn build_with_stack(&self, bins: &[String], bytes: u32) -> std::io::Result<String> {
+        let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        command
+            .current_dir(workspace())
+            .args([
+                "build",
+                "--release",
+                "--keep-going",
+                "--target",
+                "wasm32v1-none",
+                "--config",
+            ])
+            .arg(format!(
+                "target.wasm32v1-none.rustflags=[\"-Clink-args=-zstack-size={bytes}\"]"
+            ))
+            .arg("--manifest-path")
+            .arg(self.dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", self.dir.join("target-stack"));
+        for bin in bins {
+            command.args(["--bin", bin]);
+        }
+        let out = command.output()?;
         Ok(String::from_utf8_lossy(&out.stderr).into_owned())
     }
 }

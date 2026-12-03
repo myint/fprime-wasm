@@ -74,5 +74,12 @@ Two outcomes are not counted as failures:
 * the recompiled module overruns it where the original did not. That is printed
   as `STACK`: recompiling changes frame sizes, and with a stack this small a
   sequence near the limit can tip over. It is a real difference on board, but
-  one of the compiler's layout rather than of what the sequence says.
+  one of the compiler's layout rather than of what the sequence says: in seed
+  970002096, folding `[x as u8, x as u8]` to `[255, 255]` (with `x` known to
+  be `u32::MAX`) grows `main`'s frame from 432 bytes to 512, and dropping an
+  unrelated command from the original shrinks it by the same 80. So the
+  recompiled module is built again with a 4096-byte stack and compared once
+  more, and a difference then is a failure. That is skipped, and said so, when
+  the decompilation reads and writes the original's own addresses
+  (`__MEMORY`), which a bigger stack would move its data under.
 
