@@ -1696,3 +1696,64 @@ fn a_loops_step_stays_out_of_a_match_arm() {
         "{body}"
     );
 }
+
+/// A command sent from a frame, of a length the decompiler cannot know: the frame stays
+/// bytes. Its first byte used is 4 above the stack pointer.
+const FRAME: &str = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (global $sp (mut i32) (i32.const 1024))
+  (func (export "main") (local $p i32)
+    (local.set $p (i32.sub (global.get $sp) (i32.const 32)))
+    (global.set $sp (local.get $p))
+    (i32.store8 offset=4 (local.get $p) (call $cmd (i32.const 16) (i32.const 13)))
+    ;; A length the decompiler cannot know: the command stays raw, its buffer a frame.
+    (drop (call $cmd (i32.add (local.get $p) (i32.const 4))
+      (call $cmd (i32.const 16) (i32.const 13))))
+    (global.set $sp (i32.add (local.get $p) (i32.const 32))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+
+#[test]
+fn raw_memory_reserves_the_originals() {
+    // Found by `decompile_diff` (seed 940004349): a raw command buffer at the original's
+    // address lay past the end of the recompiled module's smaller memory, and trapped.
+    // In bytes, whatever size the pages: here three of 64 KiB.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 3)
+  (func (export "main")
+    (i32.store8 (i32.const 70000) (call $cmd (i32.const 16) (i32.const 13)))
+    (drop (call $cmd (i32.const 70000) (call $cmd (i32.const 16) (i32.const 13)))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let source = decompiled(wat, Some(&dictionary())).expect("decompiles");
+    assert!(
+        source.contains("#[used]\nstatic mut __MEMORY: [u8; 196608] = [0; 196608];\n"),
+        "{source}"
+    );
+    // Nothing at the original's addresses, nothing to reserve.
+    let source = decompiled(CHECKED_DP, Some(&dictionary())).expect("decompiles");
+    assert!(!source.contains("__MEMORY"), "{source}");
+}
+
+#[test]
+fn a_frame_copy_keeps_the_stack_pointers_alignment() {
+    // Found by `decompile_diff` (seed 940004349): the executor folds alignment tests on
+    // the stack pointer, 16-byte aligned, so the frame copy must start at an aligned
+    // offset from it and be aligned itself. Here the first byte used is 4 bytes above
+    // the stack pointer: the copy starts at the stack pointer.
+    let source = decompiled(FRAME, Some(&dictionary())).expect("decompiles");
+    assert!(
+        source.contains("#[repr(C, align(16))]\nstruct __Frame<const N: usize>"),
+        "{source}"
+    );
+    // From 4 below the byte used, to just past it.
+    assert!(source.contains("__Frame([0u8; 5])"), "{source}");
+    assert!(
+        source.contains("__frame0.as_mut_ptr() as usize + 4"),
+        "{source}"
+    );
+}

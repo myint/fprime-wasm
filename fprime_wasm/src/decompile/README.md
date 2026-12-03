@@ -142,7 +142,13 @@ telemetry field is a `u32` compared against `10`, not an `i32` load compared thr
   written into that `if`.
 * What could not be followed is printed as `unsafe { __load::<u32>(...) }`,
   `__store`, or a raw `cmd(...)`, with small helper functions appended. The header
-  lists each kind of thing that was left this way.
+  lists each kind of thing that was left this way. Such code runs at the original's
+  addresses, so:
+  * A `#[used]` static (`__MEMORY`) as big as the original's memory makes the
+    recompiled module's at least that big, since its own can be smaller.
+  * A stack frame kept as bytes (`__frame0`) is a 16-byte aligned `__Frame` starting
+    at an aligned offset from the stack pointer, as the original's was. `exec`
+    folds alignment tests that inlined `memcpy`s make on the stack pointer.
 
 ## Examples
 

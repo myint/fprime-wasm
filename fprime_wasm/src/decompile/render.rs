@@ -335,6 +335,8 @@ pub struct File<'a> {
     raw_imports: BTreeMap<u32, RawImport>,
     globals: BTreeMap<u32, (Ty, Option<i64>)>,
     helpers: BTreeSet<&'static str>,
+    /// Bytes of memory to reserve: the original's, when code uses its addresses.
+    reserve: u64,
 }
 
 impl<'a> File<'a> {
@@ -356,6 +358,7 @@ impl<'a> File<'a> {
             raw_imports: BTreeMap::new(),
             globals: BTreeMap::new(),
             helpers: BTreeSet::new(),
+            reserve: 0,
         }
     }
 
@@ -370,6 +373,8 @@ impl<'a> File<'a> {
             if let HostKind::Raw { import, .. } = &call.kind
                 && let Some(i) = module.imports.get(*import as usize)
             {
+                // Its arguments may be the original's addresses.
+                self.helpers.insert("absolute");
                 self.raw_imports.insert(
                     *import,
                     RawImport {
@@ -390,6 +395,13 @@ impl<'a> File<'a> {
             let mut r = Func::new(self, f, f.index == main);
             let text = r.function(f);
             bodies.push(text);
+        }
+        // Memory read and written as is, at the original's addresses: those may lie past
+        // the end of the recompiled module's own memory, which only holds its own data.
+        // Reserve as many bytes as the original had, which makes it at least that big,
+        // whatever size its pages are.
+        if self.helpers.contains("absolute") && module.memory_bytes > 0 {
+            self.reserve = module.memory_bytes;
         }
 
         let mut out = String::new();
@@ -480,6 +492,26 @@ impl<'a> File<'a> {
                  unsafe { core::ptr::read_unaligned(address as *const T) }\n}\n\n\
                  unsafe fn __store<T>(address: usize, value: T) {\n    \
                  unsafe { core::ptr::write_unaligned(address as *mut T, value) }\n}\n",
+            );
+        }
+        if self.reserve > 0 {
+            write!(
+                out,
+                "\n/// As much memory as the original had: the addresses read and written as \
+                 is are\n/// its, and may lie past the end of what this module needs for \
+                 itself.\n\
+                 #[used]\n\
+                 static mut __MEMORY: [u8; {0}] = [0; {0}];\n",
+                self.reserve
+            )
+            .unwrap();
+        }
+        if self.helpers.contains("frame") {
+            out.push_str(
+                "\n/// A stack frame kept as its bytes, aligned as the original's stack pointer \
+                 was:\n/// the code that reads it may depend on that.\n\
+                 #[repr(C, align(16))]\n\
+                 struct __Frame<const N: usize>([u8; N]);\n",
             );
         }
         if self.helpers.contains("wire") {
@@ -775,6 +807,11 @@ impl<'f, 'a> Func<'f, 'a> {
             e.0 = e.0.min(lo);
             e.1 = e.1.max(hi);
         });
+        // The executor folds alignment tests on the stack pointer, which a frame's base
+        // has the 16-byte alignment of: start the copy there, and align it so.
+        for e in frames.values_mut() {
+            e.0 = e.0.wrapping_sub(e.0.rem_euclid(16));
+        }
         self.used_bufs = used_bufs;
         self.used_status = used_status;
         self.frames = frames;
@@ -1021,12 +1058,15 @@ impl<'f, 'a> Func<'f, 'a> {
             );
             self.line(&line);
         }
+        // A stack frame the decompiler could not follow, kept as its bytes: aligned as the
+        // original's was, which the executor folded alignment tests with.
         for (f_id, (lo, hi)) in self.frames.clone() {
-            let line = format!(
-                "let mut __frame{f_id} = [0u8; {}];",
-                (i64::from(hi) - i64::from(lo)).max(1)
-            );
-            self.line(&line);
+            self.file.helpers.insert("frame");
+            let size = (i64::from(hi) - i64::from(lo)).max(1);
+            self.line(&format!(
+                "let mut __frame{f_id}_bytes = __Frame([0u8; {size}]);"
+            ));
+            self.line(&format!("let __frame{f_id} = &mut __frame{f_id}_bytes.0;"));
         }
 
         let all_permissive =
@@ -1478,7 +1518,10 @@ impl<'f, 'a> Func<'f, 'a> {
 
     fn place(&mut self, place: &Place) -> String {
         match place {
-            Place::Abs(a) => format!("{a}"),
+            Place::Abs(a) => {
+                self.file.helpers.insert("absolute");
+                format!("{a}")
+            }
             Place::Frame(f, o) => {
                 let lo = self.frames.get(f).map_or(*o, |e| e.0);
                 format!(
@@ -1487,6 +1530,8 @@ impl<'f, 'a> Func<'f, 'a> {
                 )
             }
             Place::Dyn(p, off) => {
+                // Computed, so perhaps one of the original's addresses.
+                self.file.helpers.insert("absolute");
                 let r = self.expr(p, Some(&Rt::Int(IntegerKind::U32)));
                 if *off == 0 {
                     format!("{} as usize", r.before_angle(CAST))
