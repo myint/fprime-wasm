@@ -1,7 +1,9 @@
 //! `decompile_diff`: differential fuzzing of the decompiler. See the README.
 
 use decompile_fuzz::diff::{self, Comparison, HOST_SEEDS, Scratch, Sizes};
+use fprime_dictionary::Dictionary;
 use fprime_wasm::decompile::{self, Options};
+use std::path::Path;
 
 const USAGE: &str = "usage: decompile_diff [--rounds N] [--batch N] [--start SEED]";
 
@@ -54,18 +56,12 @@ fn main() {
                 continue;
             }
             built += 1;
-            let wasm = std::fs::read(&original).expect("reading a module");
-            let source = decompile::decompile(
-                &wasm,
-                Some(&dictionary),
-                &Options {
-                    crate_name: "fuzzseq".into(),
-                    source_name: format!("s{seed}.wasm"),
-                },
-            )
-            .map(|d| decompile::format(&d.source))
-            .unwrap_or_else(|e| panic!("seed {seed}: decompile failed: {e:#}"));
-            std::fs::write(scratch.bin(&format!("rt{seed}")), source).expect("writing");
+            decompile_into(
+                &dictionary,
+                &original,
+                &scratch.bin(&format!("rt{seed}")),
+                *seed,
+            );
         }
         let log = scratch.build().expect("running cargo");
 
@@ -116,7 +112,7 @@ fn main() {
                 }
             }
         }
-        let failed = recheck(&scratch, &sizes, &overflows);
+        let failed = recheck(&scratch, &dictionary, &sizes, &overflows);
         failures += failed;
         stack_overflows += overflows.len() - failed;
         println!(
@@ -147,22 +143,65 @@ struct Overflow {
 /// Rebuild the recompiled modules that overran the guest stack with more of it, and
 /// compare them with the originals again: past the overrun, a difference in what the
 /// sequence does would otherwise go unseen. Returns how many of them still differ.
-fn recheck(scratch: &Scratch, sizes: &Sizes, overflows: &[Overflow]) -> usize {
-    // Raw code at the original's own addresses would land in the bigger stack.
+///
+/// A decompilation that reads and writes the original's own addresses (`__MEMORY`)
+/// cannot be given a bigger stack on its own: the stack would move under those
+/// addresses. For those, the original is rebuilt with the bigger stack too, that is
+/// decompiled (as `rb<seed>`), and the two are compared instead.
+fn recheck(
+    scratch: &Scratch,
+    dictionary: &Dictionary,
+    sizes: &Sizes,
+    overflows: &[Overflow],
+) -> usize {
+    if overflows.is_empty() {
+        return 0;
+    }
     let absolute = |seed: u64| {
         std::fs::read_to_string(scratch.bin(&format!("rt{seed}")))
             .is_ok_and(|source| source.contains("__MEMORY"))
     };
-    let bins: Vec<String> = overflows
+    // (original, recompiled) bins to compare, both built with the bigger stack except a
+    // plain recheck's original.
+    let pair = |seed: u64| {
+        if absolute(seed) {
+            (format!("s{seed}"), format!("rb{seed}"))
+        } else {
+            (format!("s{seed}"), format!("rt{seed}"))
+        }
+    };
+    let first: Vec<String> = overflows
         .iter()
-        .filter(|o| !absolute(o.seed))
-        .map(|o| format!("rt{}", o.seed))
+        .map(|o| {
+            if absolute(o.seed) {
+                format!("s{}", o.seed)
+            } else {
+                format!("rt{}", o.seed)
+            }
+        })
         .collect();
-    if !bins.is_empty() {
-        scratch
-            .build_with_stack(&bins, ROOMY_STACK)
+    let mut log = scratch
+        .build_with_stack(&first, ROOMY_STACK)
+        .expect("running cargo");
+    let mut second = Vec::new();
+    for o in overflows.iter().filter(|o| absolute(o.seed)) {
+        let original = scratch.module_with_stack(&format!("s{}", o.seed));
+        if original.is_file() {
+            decompile_into(
+                dictionary,
+                &original,
+                &scratch.bin(&format!("rb{}", o.seed)),
+                o.seed,
+            );
+            second.push(format!("rb{}", o.seed));
+        }
+    }
+    if !second.is_empty() {
+        log += &scratch
+            .build_with_stack(&second, ROOMY_STACK)
             .expect("running cargo");
     }
+
     let mut failures = 0;
     for o in overflows {
         let Overflow {
@@ -175,18 +214,25 @@ fn recheck(scratch: &Scratch, sizes: &Sizes, overflows: &[Overflow]) -> usize {
             "STACK seed {seed} (host {host}): the recompiled module overran the guest stack \
              ({recompiled} bytes at its deepest, the original {original})"
         );
-        let rebuilt = scratch.module_with_stack(&format!("rt{seed}"));
-        if absolute(seed) || !rebuilt.is_file() {
-            let why = if absolute(seed) {
-                "it uses the original's addresses"
-            } else {
-                "it did not rebuild"
-            };
-            println!("{head}; not rechecked with a bigger stack: {why}");
+        let (s_bin, r_bin) = pair(seed);
+        let s_module = if absolute(seed) {
+            scratch.module_with_stack(&s_bin)
+        } else {
+            scratch.module(&s_bin)
+        };
+        let r_module = scratch.module_with_stack(&r_bin);
+        if !s_module.is_file() || !r_module.is_file() {
+            failures += 1;
+            let bin = if s_module.is_file() { &r_bin } else { &s_bin };
+            println!(
+                "FAIL seed {seed}: with a {ROOMY_STACK}-byte stack, {} did not build\n{}",
+                scratch.bin(bin).display(),
+                errors_for(&log, bin)
+            );
             continue;
         }
-        let a = std::fs::read(scratch.module(&format!("s{seed}"))).expect("reading");
-        let b = std::fs::read(&rebuilt).expect("reading");
+        let a = std::fs::read(&s_module).expect("reading");
+        let b = std::fs::read(&r_module).expect("reading");
         // Hosts on which the original overran its own stack compare as the same, as in
         // the first pass; a rebuild that overruns even this stack is reported, not failed.
         let outcome = (0..HOST_SEEDS).find_map(|host| {
@@ -195,25 +241,45 @@ fn recheck(scratch: &Scratch, sizes: &Sizes, overflows: &[Overflow]) -> usize {
                 other => Some((host, other)),
             }
         });
+        let how = if absolute(seed) {
+            format!("built with a {ROOMY_STACK}-byte stack and decompiled again as {r_bin}")
+        } else {
+            format!("with a {ROOMY_STACK}-byte stack")
+        };
         match outcome {
-            None => println!("{head}; with a {ROOMY_STACK}-byte stack it does the same"),
-            Some((host, Comparison::StackOverflow { recompiled, .. })) => println!(
-                "{head}; with a {ROOMY_STACK}-byte stack it overran that too (host {host}, \
-                 {recompiled} bytes)"
-            ),
+            None => println!("{head}; {how}, it does the same"),
+            Some((host, Comparison::StackOverflow { recompiled, .. })) => {
+                println!("{head}; {how}, it overran that too (host {host}, {recompiled} bytes)")
+            }
             Some((host, Comparison::Different(difference))) => {
                 failures += 1;
                 println!(
-                    "FAIL seed {seed} (host {host}): with a {ROOMY_STACK}-byte stack, \
-                     {difference}\n  original: {}\n  decompiled: {}",
-                    scratch.bin(&format!("s{seed}")).display(),
-                    scratch.bin(&format!("rt{seed}")).display()
+                    "FAIL seed {seed} (host {host}): {how}, {difference}\n  original: {}\n  \
+                     decompiled: {}",
+                    scratch.bin(&s_bin).display(),
+                    scratch.bin(&r_bin).display()
                 );
             }
             Some((_, Comparison::Same)) => unreachable!(),
         }
     }
     failures
+}
+
+/// Decompile the module at `wasm` into the source file `to`.
+fn decompile_into(dictionary: &Dictionary, wasm: &Path, to: &Path, seed: u64) {
+    let bytes = std::fs::read(wasm).expect("reading a module");
+    let source = decompile::decompile(
+        &bytes,
+        Some(dictionary),
+        &Options {
+            crate_name: "fuzzseq".into(),
+            source_name: format!("s{seed}.wasm"),
+        },
+    )
+    .map(|d| decompile::format(&d.source))
+    .unwrap_or_else(|e| panic!("seed {seed}: decompile failed: {e:#}"));
+    std::fs::write(to, source).expect("writing");
 }
 
 /// The compiler's errors that name `bin`.

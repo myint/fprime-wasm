@@ -79,7 +79,13 @@ Two outcomes are not counted as failures:
   be `u32::MAX`) grows `main`'s frame from 432 bytes to 512, and dropping an
   unrelated command from the original shrinks it by the same 80. So the
   recompiled module is built again with a 4096-byte stack and compared once
-  more, and a difference then is a failure. That is skipped, and said so, when
-  the decompilation reads and writes the original's own addresses
-  (`__MEMORY`), which a bigger stack would move its data under.
+  more, and a difference then is a failure. When the decompilation reads and
+  writes the original's own addresses (`__MEMORY`, from raw code), a bigger
+  stack would move its data under those addresses, so the original is rebuilt
+  with the bigger stack too, decompiled again (as `rb<seed>`), and the two
+  compared instead; a failure there leaves that decompilation in
+  `src/bin/rb<seed>.rs`, of the original built into `target-stack/`.
+
+Either module overruns its stack also when its stack pointer goes below 0: a
+raw `main` can need a frame bigger than the whole stack.
 
