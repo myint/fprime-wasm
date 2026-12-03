@@ -538,6 +538,7 @@ fn stack(report: &Report) -> usize {
 const LEAF_SCRATCH: i32 = 16;
 
 /// Whether a run overran its guest stack: it reached the bottom of the reservation,
+/// moved the stack pointer below address 0 (one frame bigger than all the stack left),
 /// trapped on memory before its first frame was even in place, or trapped on memory with
 /// the stack all but full and no room below the stack pointer for a leaf function's
 /// scratch (whose store then wrapped past the bottom of memory, leaving `used` short of
@@ -549,7 +550,7 @@ fn overflowed(report: &Report) -> bool {
     );
     report.guest_stack.as_ref().is_some_and(|s| {
         let leaf_overran = s.pointer < LEAF_SCRATCH && s.used + 64 >= s.reserved;
-        s.used >= s.reserved || (trapped && (s.used == 0 || leaf_overran))
+        s.used >= s.reserved || s.pointer < 0 || (trapped && (s.used == 0 || leaf_overran))
     })
 }
 

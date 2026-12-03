@@ -1602,6 +1602,32 @@ fn a_break_that_carries_a_value_out_keeps_its_block() {
 }
 
 #[test]
+fn a_value_only_the_loops_normal_exit_sets_keeps_its_block() {
+    // From fuzzing (seed 1100020095): `$v` is set only on the way out of the loop's
+    // end, and read after it. Behind a flag, the early exit reaches that read too, and
+    // Rust rejects it as possibly uninitialised.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local $i i32) (local $v i32)
+    (local.set $i (i32.const 2))
+    (block $b
+      (loop $L
+        (br_if $b (i32.eqz (call $cmd (i32.const 16) (i32.const 13))))
+        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        (br_if $L (local.get $i))
+        (local.set $v (call $cmd (i32.const 16) (i32.const 13))))
+      (call $rsleep (i64.extend_i32_u (local.get $v))))
+    (call $rsleep (i64.const 9)))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(!body.contains("found"), "{body}");
+}
+
+#[test]
 fn a_flag_tested_to_leave_an_outer_loop_reads_as_a_bool() {
     // From review: `test_first` negates the flag's `!found`, which printed as
     // `(found as u32) != 0`.

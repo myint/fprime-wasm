@@ -47,7 +47,7 @@ pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], vars: &mut Vec<Var>, memor
     }
     // Only once nothing else would turn those breaks into an `else`.
     tail_returns(body);
-    flag_early_exits(body, vars);
+    flag_early_exits(body, calls, vars);
     let refs = refs(body, calls);
     counted_loops(body, calls, vars, &refs);
     test_first(body);
@@ -140,10 +140,10 @@ fn tail_guards(stmts: &mut Vec<Stmt>) {
 /// is the loop setting a flag: `pre; let mut found = false; loop { ..found = true; break..
 /// } if !found { tail }`. That is how a person writes "skip `tail` if the loop found
 /// something", as Rust's loops have no `else`.
-fn flag_early_exits(stmts: &mut Vec<Stmt>, vars: &mut Vec<Var>) {
+fn flag_early_exits(stmts: &mut Vec<Stmt>, calls: &[HostCall], vars: &mut Vec<Var>) {
     for stmt in stmts.iter_mut() {
         for child in stmt.children_mut() {
-            flag_early_exits(child, vars);
+            flag_early_exits(child, calls, vars);
         }
     }
     let mut i = 0;
@@ -164,7 +164,11 @@ fn flag_early_exits(stmts: &mut Vec<Stmt>, vars: &mut Vec<Var>) {
         // right before it, as the tail's end has too) stays: Rust cannot see that the
         // flag being set means the variable was, and rejects the read as possibly
         // uninitialised.
-        if !matches!(body[j], Stmt::Loop(..)) || j + 1 == body.len() || carries(&body[j], b) {
+        if !matches!(body[j], Stmt::Loop(..))
+            || j + 1 == body.len()
+            || carries(&body[j], b)
+            || reads_loop_result(body, j, calls)
+        {
             i += 1;
             continue;
         }
@@ -197,6 +201,18 @@ fn flag_early_exits(stmts: &mut Vec<Stmt>, vars: &mut Vec<Var>) {
         stmts.splice(i..i, body);
         i += n;
     }
+}
+
+/// Whether the statements after the loop `body[j]` read something the loop binds (a
+/// variable, a host call's result) and nothing ahead of it in `body` does. Only the
+/// loop's normal exit is sure to have bound it, and once the early exits reach those
+/// statements too, past a flag, Rust rejects the read as possibly uninitialised.
+fn reads_loop_result(body: &[Stmt], j: usize, calls: &[HostCall]) -> bool {
+    let before: HashSet<Bound> = bound_in(&body[..j], calls).into_iter().collect();
+    let read = refs(&body[j + 1..], calls);
+    bound_in(std::slice::from_ref(&body[j]), calls)
+        .iter()
+        .any(|b| !before.contains(b) && read.contains_key(b))
 }
 
 /// Whether a `break 'to` in `stmt` has assignments to a merge variable right before it.
