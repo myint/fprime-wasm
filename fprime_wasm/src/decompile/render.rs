@@ -857,6 +857,7 @@ impl<'f, 'a> Func<'f, 'a> {
                     VarKind::Temp => "t".to_string(),
                     VarKind::Phi => "v".to_string(),
                     VarKind::Param(i) => format!("arg{i}"),
+                    VarKind::Flag => "found".to_string(),
                 },
                 Binding::Status(c) => {
                     if !self.used_status.contains(&c) {
@@ -891,7 +892,11 @@ impl<'f, 'a> Func<'f, 'a> {
                     }
                 }
             };
-            let name = self.fresh(&base, matches!(binding, Binding::Var(_)));
+            let numbered = match binding {
+                Binding::Var(v) => self.file.vars[v].kind != VarKind::Flag,
+                _ => false,
+            };
+            let name = self.fresh(&base, numbered);
             self.names.insert(binding, name);
         }
 
@@ -983,13 +988,16 @@ impl<'f, 'a> Func<'f, 'a> {
         let mut reassigned = HashSet::new();
         fn assigns(
             stmts: &[Stmt],
+            vars: &[Var],
             in_loop: bool,
             phis: &mut BTreeSet<VarId>,
             again: &mut HashSet<VarId>,
         ) {
             let mut here = HashSet::new();
             for stmt in stmts {
-                if let Stmt::Assign(v, _) = stmt {
+                if let Stmt::Assign(v, _) = stmt
+                    && vars[*v].kind != VarKind::Flag
+                {
                     phis.insert(*v);
                     if in_loop || !here.insert(*v) {
                         again.insert(*v);
@@ -997,11 +1005,11 @@ impl<'f, 'a> Func<'f, 'a> {
                 }
                 let looped = in_loop || matches!(stmt, Stmt::Loop(..) | Stmt::For(..));
                 for child in stmt.children() {
-                    assigns(child, looped, phis, again);
+                    assigns(child, vars, looped, phis, again);
                 }
             }
         }
-        assigns(&f.body, false, &mut phis, &mut reassigned);
+        assigns(&f.body, self.file.vars, false, &mut phis, &mut reassigned);
         for v in &phis {
             let ty = self.file.vars[*v].ty;
             self.var_rt.insert(*v, wasm_rt(ty));
@@ -1167,6 +1175,26 @@ impl<'f, 'a> Func<'f, 'a> {
 
     fn stmt_inner(&mut self, stmt: &Stmt, mode: &mut Mode) {
         match stmt {
+            // A flag is declared where it starts false, and is a `bool`.
+            Stmt::Let(v, value) if self.file.vars[*v].kind == VarKind::Flag => {
+                self.var_rt.insert(*v, Rt::Bool);
+                let truth = if value.as_i64() == Some(0) {
+                    "false"
+                } else {
+                    "true"
+                };
+                let line = format!("let mut {} = {truth};", self.name(Binding::Var(*v)));
+                self.line(&line);
+            }
+            Stmt::Assign(v, value) if self.file.vars[*v].kind == VarKind::Flag => {
+                let truth = if value.as_i64() == Some(0) {
+                    "false"
+                } else {
+                    "true"
+                };
+                let line = format!("{} = {truth};", self.name(Binding::Var(*v)));
+                self.line(&line);
+            }
             Stmt::Let(v, value) => {
                 let r = self.expr(value, None);
                 self.var_rt.insert(*v, r.rt.clone());
@@ -2072,8 +2100,11 @@ impl<'f, 'a> Func<'f, 'a> {
                 if let Some(r) = self.zero_test(a, true) {
                     return r;
                 }
-                // `!(x == 0)` reads better as `x != 0`.
+                // `!(x == 0)` reads better as `x != 0`, and is `x` for a `bool`.
                 if let Sym::Un(inner_ty, UnOp::Eqz, x) = &**a {
+                    if self.nat(x) == Rt::Bool {
+                        return self.expr(x, Some(&Rt::Bool));
+                    }
                     let zero = super::sym::int(*inner_ty, 0);
                     return self.compare(*inner_ty, BinOp::Ne, x, &zero);
                 }

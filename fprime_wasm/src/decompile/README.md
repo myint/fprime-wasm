@@ -122,6 +122,8 @@ is faithful but unreadable. `tidy.rs` rewrites it into code a person would write
   loop becomes a `break`. A block that ends the function goes: a `break` out of it is
   a `return`. At the end of the function, `if c { return } rest` is `if !c { rest }`,
   and consecutive guards join with `&&`.
+* A block left only from inside one loop in it becomes a flag:
+  `let mut found = false; loop { ..found = true; break.. } if !found { rest }`.
 
 ### 4. `render`: print Rust
 
@@ -199,7 +201,7 @@ form, and the decompiler prints what the module does. The steps:
 
 ### Loops, early exits, serial ports and a struct argument
 
-The source:
+The source, condensed from `crates/bench/src/bin/loop_serve.rs`:
 
 ```rust
 #[fprime_main]
@@ -256,13 +258,15 @@ pub fn main() {
     set_fail_mode(FailMode::Permissive);
     let serial_in_0 = serial_in!(u32, 0);
     let serial_out_0 = serial_out!(u32, 0);
-    'b2: {
-        for _ in 0..5 {
-            if CdhCore.cmdDisp.CMD_NO_OP() == CmdResponse::Ok {
-                break 'b2;
-            }
-            rsleep(1000);
+    let mut found = false;
+    for _ in 0..5 {
+        if CdhCore.cmdDisp.CMD_NO_OP() == CmdResponse::Ok {
+            found = true;
+            break;
         }
+        rsleep(1000);
+    }
+    if !found {
         message(EventSeverity::WarningHi, "no-op never accepted");
         return;
     }
@@ -316,6 +320,10 @@ What came back, and how:
 * **The retry loop** is a `for _ in 0..5`. LLVM compiled it as a down-counter tested at
   the bottom. `tidy` simulated the counter, found it takes five values and is not
   used outside the loop, and wrote the loop as a range.
+* **The `ok` flag** is `found`. LLVM dropped the variable: the `break` jumps out of a
+  block, past the message, and the loop's normal exit falls into it. `tidy` writes
+  such a block, left only from inside one loop, as a flag the loop sets and an `if`
+  that tests it.
 * **The `while` loop** came back as written. The loop tests first and the read of
   `EventsDropped` is used once, so the read sits in the condition.
 * **The serving loop's counter `i`** is used, in the value sent, so it is named.
@@ -328,9 +336,6 @@ What came back, and how:
 
 What did not come back:
 
-* **The `ok` flag** is a labelled block. It was compiled into a branch out of the
-  loop that skips the code after it, and nothing yet recognises that as
-  `if !ok { ...; return; }`. The code is equivalent, just not idiomatic.
 * **The `match`** is a jump table followed by the arms' code, which is how a Wasm
   `br_table` arrives. Moving each arm's body into the `match` arm it jumps from is not
   done yet.

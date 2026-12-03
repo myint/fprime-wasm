@@ -113,6 +113,9 @@ pub enum VarKind {
     /// Assigned on each path into a merge.
     Phi,
     Param(u32),
+    /// Made by `tidy`: set when a loop is left early, for the code that only runs when it
+    /// was not. A `bool`: `Let` to 0 before the loop, `Assign`ed 1, read through `eqz`.
+    Flag,
 }
 
 #[derive(Debug, Clone)]

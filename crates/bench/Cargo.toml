@@ -297,6 +297,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "loop_serve"
+required-features = ["wasm"]
+test = false
+bench = false
+
+[[bin]]
 name = "loop_while"
 required-features = ["wasm"]
 test = false

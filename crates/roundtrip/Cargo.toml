@@ -286,6 +286,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "rt_loop_serve"
+path = "src/bin/loop_serve.rs"
+required-features = ["wasm"]
+test = false
+bench = false
+
+[[bin]]
 name = "rt_loop_while"
 path = "src/bin/loop_while.rs"
 required-features = ["wasm"]

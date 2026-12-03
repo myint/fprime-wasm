@@ -30,7 +30,7 @@ pub fn expand_edges(body: &mut Vec<Stmt>, edges: &[Vec<Stmt>]) {
 
 /// `memory` is the linear memory the module declares, in bytes: a store past it traps,
 /// which is something the sequence does, not a value to fold away.
-pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
+pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], vars: &mut Vec<Var>, memory: u64) {
     for _ in 0..8 {
         let before = format!("{body:?}");
         simplify(body);
@@ -47,8 +47,9 @@ pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], memory: u64) {
     }
     // Only once nothing else would turn those breaks into an `else`.
     tail_returns(body);
+    flag_early_exits(body, vars);
     let refs = refs(body, calls);
-    counted_loops(body, calls, &refs);
+    counted_loops(body, calls, vars, &refs);
     test_first(body);
     finish_loops(body);
     // `return;` at the very end of a function says nothing.
@@ -133,6 +134,102 @@ fn tail_guards(stmts: &mut Vec<Stmt>) {
             Stmt::If(sym::eqz(c), rest, vec![])
         });
     }
+}
+
+/// A block left only from inside one loop in it, `'b: { pre; loop { ..break 'b.. } tail }`,
+/// is the loop setting a flag: `pre; let mut found = false; loop { ..found = true; break..
+/// } if !found { tail }`. That is how a person writes "skip `tail` if the loop found
+/// something", as Rust's loops have no `else`.
+fn flag_early_exits(stmts: &mut Vec<Stmt>, vars: &mut Vec<Var>) {
+    for stmt in stmts.iter_mut() {
+        for child in stmt.children_mut() {
+            flag_early_exits(child, vars);
+        }
+    }
+    let mut i = 0;
+    while i < stmts.len() {
+        let Stmt::Block(b, body) = &stmts[i] else {
+            i += 1;
+            continue;
+        };
+        let b = *b;
+        let leaving: Vec<usize> = (0..body.len())
+            .filter(|&j| mentions_label(std::slice::from_ref(&body[j]), b))
+            .collect();
+        let [j] = leaving[..] else {
+            i += 1;
+            continue;
+        };
+        // A `break 'b` that carries values into the merge after the block (assignments
+        // right before it, as the tail's end has too) stays: Rust cannot see that the
+        // flag being set means the variable was, and rejects the read as possibly
+        // uninitialised.
+        if !matches!(body[j], Stmt::Loop(..)) || j + 1 == body.len() || carries(&body[j], b) {
+            i += 1;
+            continue;
+        }
+        let Stmt::Block(_, mut body) = stmts.remove(i) else {
+            unreachable!("checked above")
+        };
+        let tail: Vec<Stmt> = body.drain(j + 1..).collect();
+        let Some(Stmt::Loop(l, mut looped)) = body.pop() else {
+            unreachable!("checked above")
+        };
+        let flag = vars.len();
+        vars.push(Var {
+            ty: Ty::I32,
+            kind: VarKind::Flag,
+        });
+        set_and_break(&mut looped, b, flag, l);
+        let read = sym::eqz(std::rc::Rc::new(Sym::Var(flag, Ty::I32)));
+        // Ahead of the assignments that start the loop, which [`counted_loops`] reads
+        // as its counter's first value.
+        let at = body.len()
+            - body
+                .iter()
+                .rev()
+                .take_while(|s| matches!(s, Stmt::Assign(..)))
+                .count();
+        body.insert(at, Stmt::Let(flag, sym::i32c(0)));
+        body.push(Stmt::Loop(l, looped));
+        body.push(Stmt::If(read, tail, vec![]));
+        let n = body.len();
+        stmts.splice(i..i, body);
+        i += n;
+    }
+}
+
+/// Whether a `break 'to` in `stmt` has assignments to a merge variable right before it.
+fn carries(stmt: &Stmt, to: LabelId) -> bool {
+    stmt.children().iter().any(|list| {
+        list.iter().enumerate().any(|(k, s)| {
+            matches!(s, Stmt::Break(l) if *l == to)
+                && list[..k]
+                    .iter()
+                    .rev()
+                    .take_while(|p| matches!(p, Stmt::Assign(..) | Stmt::Let(..)))
+                    .any(|p| matches!(p, Stmt::Assign(..)))
+        }) || list.iter().any(|s| carries(s, to))
+    })
+}
+
+/// Every `break 'from` in `stmts` as `flag = 1; break 'to`.
+fn set_and_break(stmts: &mut Vec<Stmt>, from: LabelId, flag: VarId, to: LabelId) {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut stmt in stmts.drain(..) {
+        if let Stmt::Break(l) = stmt
+            && l == from
+        {
+            out.push(Stmt::Assign(flag, sym::i32c(1)));
+            out.push(Stmt::Break(to));
+            continue;
+        }
+        for child in stmt.children_mut() {
+            set_and_break(child, from, flag, to);
+        }
+        out.push(stmt);
+    }
+    *stmts = out;
 }
 
 /// Every `break 'from` in `stmts` as `return;`.
@@ -259,15 +356,20 @@ const MAX_TRIPS: i64 = 1 << 20;
 /// When `c` and `next` depend on `v` alone, running them from `a` gives every value the
 /// counter takes. If those step evenly and nothing but the loop touches `v`, the loop
 /// is `for v in …`, whatever `c` and `next` were spelled as.
-fn counted_loops(stmts: &mut Vec<Stmt>, calls: &[HostCall], refs: &HashMap<Bound, usize>) {
+fn counted_loops(
+    stmts: &mut Vec<Stmt>,
+    calls: &[HostCall],
+    vars: &[Var],
+    refs: &HashMap<Bound, usize>,
+) {
     for stmt in stmts.iter_mut() {
         for child in stmt.children_mut() {
-            counted_loops(child, calls, refs);
+            counted_loops(child, calls, vars, refs);
         }
     }
     let mut i = 0;
     while i < stmts.len() {
-        if let Some((init, var, counted)) = counted_loop(stmts, i, calls, refs) {
+        if let Some((init, var, counted)) = counted_loop(stmts, i, calls, vars, refs) {
             let Stmt::Loop(label, mut inner) = stmts.remove(i) else {
                 unreachable!("checked to be a loop")
             };
@@ -287,6 +389,7 @@ fn counted_loop(
     stmts: &[Stmt],
     i: usize,
     calls: &[HostCall],
+    vars: &[Var],
     refs: &HashMap<Bound, usize>,
 ) -> Option<(usize, VarId, Counted)> {
     let Stmt::Loop(label, inner) = &stmts[i] else {
@@ -346,11 +449,10 @@ fn counted_loop(
     }
     // Nor anything else the body binds: Rust holds that a `for` may not run at all, so
     // a binding the body assigns would be possibly-uninitialised after it, where the
-    // bottom-tested loop always ran once.
-    if bound_in(body, calls)
-        .iter()
-        .any(|b| refs.get(b) != local.get(b))
-    {
+    // bottom-tested loop always ran once. A flag is set before the loop.
+    if bound_in(body, calls).iter().any(|b| {
+        refs.get(b) != local.get(b) && !matches!(b, Bound::Var(v) if vars[*v].kind == VarKind::Flag)
+    }) {
         return None;
     }
     let depends_on_var_alone = |s: &S| {

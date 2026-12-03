@@ -73,10 +73,10 @@ pub fn decompile(
         functions.push(exec.function(next, false));
     }
 
-    let ctx = std::mem::take(&mut exec.ctx);
+    let mut ctx = std::mem::take(&mut exec.ctx);
     for f in &mut functions {
         tidy::expand_edges(&mut f.body, &ctx.edges);
-        tidy::tidy(&mut f.body, &ctx.calls, module.memory_bytes);
+        tidy::tidy(&mut f.body, &ctx.calls, &mut ctx.vars, module.memory_bytes);
     }
 
     let mut warnings: Vec<String> = ctx.warnings.iter().cloned().collect();

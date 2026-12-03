@@ -1512,3 +1512,112 @@ fn a_nested_division_is_not_joined_into_a_bitwise_and() {
     assert_no_bitwise_join(&source[source.find("pub fn main").expect("main")..]);
     assert!(source.contains("rsleep(5);"), "{source}");
 }
+
+/// A no-op retried while the dispatcher refuses it, `$found` left once one is accepted.
+const RETRY: &str = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (block $found
+      (loop $retry
+        BODY
+        (br_if $retry (call $cmd (i32.const 16) (i32.const 13))))
+      (call $rsleep (i64.const 7)))
+    (call $rsleep (i64.const 9)))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+
+#[test]
+fn leaving_a_loop_to_skip_what_follows_it_sets_a_flag() {
+    let wat = RETRY.replace(
+        "BODY",
+        "(br_if $found (i32.eqz (call $cmd (i32.const 16) (i32.const 13))))
+         (call $rsleep (i64.const 1000))",
+    );
+    let body = main_body(&wat, Some(&dictionary()));
+    assert!(!body.contains("'b"), "{body}");
+    assert!(
+        body.contains("    let mut found = false;\n    loop {\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("found = true;\n            break;\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("    if !found {\n        rsleep(7);\n    }\n    rsleep(9);\n}"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_flag_set_in_an_inner_loop_breaks_the_outer_one() {
+    let wat = RETRY.replace(
+        "BODY",
+        "(loop $inner
+           (br_if $found (i32.eqz (call $cmd (i32.const 16) (i32.const 13))))
+           (call $rsleep (i64.const 1000))
+           (br_if $inner (call $cmd (i32.const 16) (i32.const 13))))",
+    );
+    let body = main_body(&wat, Some(&dictionary()));
+    assert!(body.contains("found = true;\n"), "{body}");
+    // The flag's loop is named, and the inner `break` names it.
+    let outer = body.find(": loop {").expect("a named outer loop");
+    let label = &body[body[..outer].rfind(char::is_whitespace).unwrap() + 1..outer];
+    assert!(body.contains(&format!("break {label};")), "{body}");
+    assert!(
+        body.contains("if !found {\n        rsleep(7);\n    }"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_break_that_carries_a_value_out_keeps_its_block() {
+    // From review: as a flag, `v1` (set before the `break` and at the tail's end) was
+    // possibly uninitialised where it is read, which Rust rejects.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func $f (param $x i32) (result i32) (local $i i32)
+    (local.set $i (i32.const 5))
+    (block $b
+      (loop $L
+        (br_if $b (i32.eqz (call $cmd (local.get $x) (i32.const 13))))
+        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        (br_if $L (local.get $i)))
+      (call $rsleep (i64.const 7)))
+    (call $rsleep (i64.const 9))
+    (local.get $i))
+  (func (export "main")
+    (call $rsleep (i64.extend_i32_u (call $f (i32.const 16)))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let source = decompiled(wat, Some(&dictionary())).expect("decompiles");
+    assert!(!source.contains("found"), "{source}");
+    assert!(source.contains("rsleep(7);"), "{source}");
+}
+
+#[test]
+fn a_flag_tested_to_leave_an_outer_loop_reads_as_a_bool() {
+    // From review: `test_first` negates the flag's `!found`, which printed as
+    // `(found as u32) != 0`.
+    let wat = RETRY
+        .replace(
+            "BODY",
+            "(br_if $found (i32.eqz (call $cmd (i32.const 16) (i32.const 13))))
+             (call $rsleep (i64.const 1000))",
+        )
+        .replace("(block $found", "(loop $outer (block $found")
+        .replace(
+            "(call $rsleep (i64.const 7)))",
+            "(call $rsleep (i64.const 7)) (br $outer)))",
+        );
+    let body = main_body(&wat, Some(&dictionary()));
+    assert!(body.contains("let mut found = false;"), "{body}");
+    assert!(!body.contains("found as"), "{body}");
+    assert!(body.contains("if found {"), "{body}");
+}
