@@ -31,21 +31,8 @@ pub fn main() {
         let received = serial_in_0.recv_block();
         let (commands_dispatched, _) = CdhCore.cmdDisp.CommandsDispatched();
         serial_out_0.send((i + (received + commands_dispatched) as i32) as u32);
-        'b87: {
-            'b88: {
-                'b89: {
-                    match received {
-                        0 => {
-                            break 'b89;
-                        }
-                        1 => {
-                            break 'b88;
-                        }
-                        _ => {}
-                    }
-                    message(EventSeverity::ActivityLo, "unknown request");
-                    break 'b87;
-                }
+        match received {
+            0 => {
                 Ref.typeDemo.SEND_SCALARS(ScalarStruct {
                     i8: -1,
                     i16: 2,
@@ -58,12 +45,16 @@ pub fn main() {
                     f32: 1.5,
                     f64: 2.5,
                 });
-                break 'b87;
             }
-            Ref.typeDemo.CHOICE_PAIR(ChoicePair {
-                firstChoice: ONE,
-                secondChoice: RED,
-            });
+            1 => {
+                Ref.typeDemo.CHOICE_PAIR(ChoicePair {
+                    firstChoice: ONE,
+                    secondChoice: RED,
+                });
+            }
+            _ => {
+                message(EventSeverity::ActivityLo, "unknown request");
+            }
         }
     }
 }

@@ -1415,15 +1415,19 @@ impl<'f, 'a> Func<'f, 'a> {
                 self.line(&format!("match {} {{", scrutinee.text));
                 self.depth += 1;
                 let start = *mode;
-                for (cases, arm) in arms {
+                let cases = arms.iter().map(|(cases, arm)| {
                     let pattern: Vec<String> = cases.iter().map(u32::to_string).collect();
+                    (pattern.join(" | "), arm)
+                });
+                for (pattern, arm) in cases.chain([("_".to_string(), default)]) {
                     *mode = start;
-                    self.nested(&format!("{} => {{", pattern.join(" | ")), arm, mode);
-                    self.line("}");
+                    if arm.is_empty() {
+                        self.line(&format!("{pattern} => {{}}"));
+                    } else {
+                        self.nested(&format!("{pattern} => {{"), arm, mode);
+                        self.line("}");
+                    }
                 }
-                *mode = start;
-                self.nested("_ => {", default, mode);
-                self.line("}");
                 self.depth -= 1;
                 self.line("}");
             }

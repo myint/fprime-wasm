@@ -634,6 +634,13 @@ fn hoist_else(body: &mut Vec<Stmt>, label: LabelId) -> bool {
 }
 
 fn simplify(body: &mut Vec<Stmt>) {
+    simplify_list(body, false);
+}
+
+/// [`simplify`], where `looped` says `body` is a loop's: the code after a `match` there
+/// is the loop's step and test, which `test_first`, `counted_loops` and render's `while`
+/// look for at the end of the body, so it stays out of the `match`.
+fn simplify_list(body: &mut Vec<Stmt>, looped: bool) {
     let mut out: Vec<Stmt> = Vec::with_capacity(body.len());
     for stmt in body.drain(..) {
         if out.last().is_some_and(Stmt::diverges) {
@@ -651,7 +658,8 @@ fn simplify(body: &mut Vec<Stmt>) {
                 }
                 loop {
                     strip_tail(&mut inner, label, false);
-                    if !hoist_tail(&mut inner, label) {
+                    let sunk = sink_blocks(&mut inner, label);
+                    if !hoist_tail(&mut inner, label) && !sunk {
                         break;
                     }
                     simplify(&mut inner);
@@ -663,7 +671,7 @@ fn simplify(body: &mut Vec<Stmt>) {
                 }
             }
             Stmt::Loop(label, mut inner) => {
-                simplify(&mut inner);
+                simplify_list(&mut inner, true);
                 // The trailing `continue` stays until [`finish_loops`]: it is what says
                 // this repeats.
                 if continues(&inner, label) {
@@ -709,7 +717,127 @@ fn simplify(body: &mut Vec<Stmt>) {
             other => out.push(other),
         }
     }
+    if !looped {
+        sink_into_default(&mut out);
+    }
     *body = out;
+}
+
+/// Whether control can run off the end of `stmts`. Conservative: `true` unless the
+/// last statement, or every way through it, jumps.
+fn falls_through(stmts: &[Stmt]) -> bool {
+    match stmts.last() {
+        None => true,
+        Some(s) if s.diverges() => false,
+        Some(Stmt::If(_, a, b)) => falls_through(a) || falls_through(b),
+        Some(Stmt::Match(_, arms, default)) => {
+            arms.iter().any(|(_, a)| falls_through(a)) || falls_through(default)
+        }
+        _ => true,
+    }
+}
+
+/// How often `stmts` break out to `label`, and whether any of them is inside a loop.
+fn breaks_to(stmts: &[Stmt], label: LabelId, in_loop: bool, n: &mut usize, looped: &mut bool) {
+    for stmt in stmts {
+        if let Stmt::Break(l) = stmt
+            && *l == label
+        {
+            *n += 1;
+            *looped |= in_loop;
+        }
+        let deeper = in_loop || matches!(stmt, Stmt::Loop(..) | Stmt::For(..));
+        for child in stmt.children() {
+            breaks_to(child, label, deeper, n, looped);
+        }
+    }
+}
+
+/// `'c: { ..break 'c.. } rest`, inside block `'parent` where `rest` runs to its end, with
+/// one `break 'c` and an end of `'c` that is never reached: `rest` belongs where that
+/// `break` is, and `'c` goes. This is how a `match` arrives, a jump table out of
+/// nested blocks with each arm's code after its block.
+fn sink_blocks(stmts: &mut Vec<Stmt>, parent: LabelId) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i + 1 < stmts.len() {
+        let Stmt::Block(c, inner) = &stmts[i] else {
+            i += 1;
+            continue;
+        };
+        let c = *c;
+        let (mut n, mut looped) = (0, false);
+        breaks_to(inner, c, false, &mut n, &mut looped);
+        // Not into a loop: the code would repeat with it, read as though it did.
+        if n != 1 || looped || falls_through(inner) {
+            i += 1;
+            continue;
+        }
+        let mut rest: Vec<Stmt> = stmts.drain(i + 1..).collect();
+        if falls_through(&rest) {
+            // Running off the end of `rest` was leaving `'parent`.
+            rest.push(Stmt::Break(parent));
+        }
+        let Some(Stmt::Block(_, mut inner)) = stmts.pop() else {
+            unreachable!("checked above")
+        };
+        let mut rest = Some(rest);
+        replace_break(&mut inner, c, &mut rest);
+        debug_assert!(rest.is_none(), "the one `break 'c`");
+        stmts.extend(inner);
+        changed = true;
+    }
+    changed
+}
+
+/// The `break 'label` in `stmts` as `with`, taken.
+fn replace_break(stmts: &mut Vec<Stmt>, label: LabelId, with: &mut Option<Vec<Stmt>>) {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut stmt in stmts.drain(..) {
+        if let Stmt::Break(l) = stmt
+            && l == label
+            && let Some(code) = with.take()
+        {
+            out.extend(code);
+            continue;
+        }
+        for child in stmt.children_mut() {
+            replace_break(child, label, with);
+        }
+        out.push(stmt);
+    }
+    *stmts = out;
+}
+
+/// `match s { arms }` followed by `rest`, where every arm but one jumps: `rest` runs
+/// only after that one, so it belongs at that arm's end, as [`hoist_else`] does for an
+/// `if`.
+fn sink_into_default(stmts: &mut Vec<Stmt>) {
+    for i in 0..stmts.len().saturating_sub(1) {
+        let Stmt::Match(_, arms, default) = &stmts[i] else {
+            continue;
+        };
+        let open: Vec<usize> = arms
+            .iter()
+            .map(|(_, a)| a)
+            .chain([default])
+            .enumerate()
+            .filter(|(_, a)| falls_through(a))
+            .map(|(k, _)| k)
+            .collect();
+        let [k] = open[..] else {
+            continue;
+        };
+        let rest: Vec<Stmt> = stmts.drain(i + 1..).collect();
+        let Stmt::Match(_, arms, default) = &mut stmts[i] else {
+            unreachable!("checked above")
+        };
+        match arms.get_mut(k) {
+            Some((_, arm)) => arm.extend(rest),
+            None => default.extend(rest),
+        }
+        return;
+    }
 }
 
 // ---------------------------------------------------------------------------------------

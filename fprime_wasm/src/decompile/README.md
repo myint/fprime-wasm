@@ -124,6 +124,10 @@ is faithful but unreadable. `tidy.rs` rewrites it into code a person would write
   and consecutive guards join with `&&`.
 * A block left only from inside one loop in it becomes a flag:
   `let mut found = false; loop { ..found = true; break.. } if !found { rest }`.
+* **`match`:** the code after a block that is left by one `break`, not from inside a
+  loop, and not by running off its end, moves to that `break`. The code after a
+  `match` moves into its one arm that does not jump away, unless it is a loop's step
+  and test at the end of the loop's body. Together they put a jump table's code into its arms.
 
 ### 4. `render`: print Rust
 
@@ -277,21 +281,8 @@ pub fn main() {
         let received = serial_in_0.recv_block();
         let (commands_dispatched, _) = CdhCore.cmdDisp.CommandsDispatched();
         serial_out_0.send((i + (received + commands_dispatched) as i32) as u32);
-        'b87: {
-            'b88: {
-                'b89: {
-                    match received {
-                        0 => {
-                            break 'b89;
-                        }
-                        1 => {
-                            break 'b88;
-                        }
-                        _ => {}
-                    }
-                    message(EventSeverity::ActivityLo, "unknown request");
-                    break 'b87;
-                }
+        match received {
+            0 => {
                 Ref.typeDemo.SEND_SCALARS(ScalarStruct {
                     i8: -1,
                     i16: 2,
@@ -304,12 +295,16 @@ pub fn main() {
                     f32: 1.5,
                     f64: 2.5,
                 });
-                break 'b87;
             }
-            Ref.typeDemo.CHOICE_PAIR(ChoicePair {
-                firstChoice: ONE,
-                secondChoice: RED,
-            });
+            1 => {
+                Ref.typeDemo.CHOICE_PAIR(ChoicePair {
+                    firstChoice: ONE,
+                    secondChoice: RED,
+                });
+            }
+            _ => {
+                message(EventSeverity::ActivityLo, "unknown request");
+            }
         }
     }
 }
@@ -329,6 +324,9 @@ What came back, and how:
 * **The serving loop's counter `i`** is used, in the value sent, so it is named.
   `serial_in_0` and `serial_out_0` are the ports: the `serial_recv` and `serial_send`
   host calls name port 0 and move four bytes, so the ports are `u32`.
+* **The `match`** arrives as a Wasm `br_table`: a jump out of nested blocks, each
+  arm's code after its block. `tidy` moves each arm's code to the one `break` that
+  reaches it, and the code after the `match` into the one arm that does not jump away.
 * **`SEND_SCALARS`** decodes field by field against `ScalarStruct`'s layout. The one
   field that was not a constant, `u32`, traces back through memory to the telemetry
   read, so it is printed as `commands_dispatched`. The floats come back exactly
@@ -336,9 +334,6 @@ What came back, and how:
 
 What did not come back:
 
-* **The `match`** is a jump table followed by the arms' code, which is how a Wasm
-  `br_table` arrives. Moving each arm's body into the `match` arm it jumps from is not
-  done yet.
 * **Names and comments** are gone, and `rsleep(1_000)` is `rsleep(1000)`.
 * **The send's arithmetic** shows LLVM's operation order and Wasm's signedness, which
   is why `i32` and `u32` casts appear.

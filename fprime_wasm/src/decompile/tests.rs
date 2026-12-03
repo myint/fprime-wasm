@@ -1621,3 +1621,78 @@ fn a_flag_tested_to_leave_an_outer_loop_reads_as_a_bool() {
     assert!(!body.contains("found as"), "{body}");
     assert!(body.contains("if found {"), "{body}");
 }
+
+#[test]
+fn a_jump_table_gets_its_arms_code() {
+    // A `match` as LLVM emits it: a `br_table` out of nested blocks, each arm's code
+    // after its block, all leaving `$end`.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (block $end
+      (block $one
+        (block $zero
+          (block $other
+            (br_table $zero $one $other (call $cmd (i32.const 16) (i32.const 13))))
+          (call $rsleep (i64.const 3))
+          (br $end))
+        (call $rsleep (i64.const 1))
+        (br $end))
+      (call $rsleep (i64.const 2)))
+    (call $rsleep (i64.const 9)))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(!body.contains("'b"), "{body}");
+    let arms = [
+        ("0 => {", "rsleep(1);"),
+        ("1 => {", "rsleep(2);"),
+        ("_ => {", "rsleep(3);"),
+    ];
+    for (arm, code) in arms {
+        assert!(
+            body.contains(&format!("        {arm}\n            {code}\n        }}")),
+            "{body}"
+        );
+    }
+    assert!(body.ends_with("    }\n    rsleep(9);\n}\n"), "{body}");
+}
+
+#[test]
+fn a_loops_step_stays_out_of_a_match_arm() {
+    // From review: the one arm that falls through took the loop's step and test, which
+    // then read as `if v0 + 1 < 10 { v0 = v0 + 1; continue; } break;` inside the arm.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main") (local i32)
+    (loop $l
+      (block $one
+        (block $zero
+          (block $other
+            (br_table $zero $one $other (call $cmd (i32.const 16) (i32.const 13))))
+          (call $rsleep (i64.const 3))
+          (br $l))
+        (call $rsleep (i64.const 1))
+        (return))
+      (call $rsleep (i64.const 2))
+      (local.set 0 (i32.add (local.get 0) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get 0) (i32.const 10)))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let body = main_body(wat, Some(&dictionary()));
+    assert!(!body.contains("'b"), "{body}");
+    assert!(body.contains("            1 => {}\n"), "{body}");
+    // The step and test end the loop's body, as `test_first` writes them.
+    assert!(
+        body.contains(
+            "        rsleep(2);\n        if ((v0 + 1) as u32) >= 10 {\n            break;\n"
+        ),
+        "{body}"
+    );
+}
