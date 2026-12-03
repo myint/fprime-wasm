@@ -300,7 +300,23 @@ struct RawImport {
     results: Vec<Ty>,
 }
 
+/// Where `main`'s body lays the original's data into `__MEMORY`, if code needs it.
+const IMAGE_MARK: &str = "\u{0}image\u{0}";
+
 impl RawImport {
+    /// Which of its arguments are addresses in the original's memory.
+    fn pointers(&self) -> &'static [usize] {
+        if self.module != "fprime_v1" {
+            return &[];
+        }
+        match self.name.as_str() {
+            "cmd" | "time" => &[0],
+            "event" | "prm" | "serial_send" => &[1],
+            "tlm" | "serial_recv" => &[1, 3],
+            _ => &[],
+        }
+    }
+
     /// A Rust name for it. The import's own name may be anything at all; the
     /// declaration's `link_name` carries it.
     fn ident(&self, index: u32) -> String {
@@ -337,6 +353,12 @@ pub struct File<'a> {
     helpers: BTreeSet<&'static str>,
     /// Bytes of memory to reserve: the original's, when code uses its addresses.
     reserve: u64,
+    /// Where the original's own addresses go, when code reads and writes memory as is:
+    /// the top of its stack, below which an address is one of this module's own stack
+    /// frames, and the end of its memory. See [`File::support`]'s `__at`.
+    relocate: Option<(u64, u64)>,
+    /// The original's data segments, as runs of bytes, to lay into `__MEMORY`.
+    image: Vec<(u32, Vec<u8>)>,
 }
 
 impl<'a> File<'a> {
@@ -359,6 +381,8 @@ impl<'a> File<'a> {
             globals: BTreeMap::new(),
             helpers: BTreeSet::new(),
             reserve: 0,
+            relocate: None,
+            image: Vec::new(),
         }
     }
 
@@ -389,6 +413,30 @@ impl<'a> File<'a> {
         for (i, g) in module.globals.iter().enumerate() {
             self.globals.insert(i as u32, (g.ty, g.init));
         }
+        // The original's data lies above its stack (`rust-lld` puts the stack first).
+        // Only a module laid out that way is relocated: one with data below where its
+        // stack pointer starts (or past its memory) is not, and is left as it was.
+        let top = module
+            .stack_pointer()
+            .and_then(|g| module.globals[g as usize].init)
+            .filter(|&t| t > 0 && (t as u64) <= module.memory_bytes)
+            .filter(|&t| {
+                module
+                    .data
+                    .keys()
+                    .all(|&a| i64::from(a) >= t && u64::from(a) < module.memory_bytes)
+            });
+        if let Some(top) = top {
+            self.relocate = Some((top as u64, module.memory_bytes));
+            for (&at, &byte) in &module.data {
+                match self.image.last_mut() {
+                    Some((start, run)) if *start as u64 + run.len() as u64 == u64::from(at) => {
+                        run.push(byte)
+                    }
+                    _ => self.image.push((at, vec![byte])),
+                }
+            }
+        }
 
         let mut bodies = Vec::new();
         for f in functions {
@@ -402,6 +450,17 @@ impl<'a> File<'a> {
         // whatever size its pages are.
         if self.helpers.contains("absolute") && module.memory_bytes > 0 {
             self.reserve = module.memory_bytes;
+        }
+        let relocating = self.helpers.contains("absolute") && self.relocate.is_some();
+        for body in &mut bodies {
+            *body = body.replace(
+                IMAGE_MARK,
+                if relocating && !self.image.is_empty() {
+                    "    unsafe { __image() };\n"
+                } else {
+                    ""
+                },
+            );
         }
 
         let mut out = String::new();
@@ -505,6 +564,39 @@ impl<'a> File<'a> {
                 self.reserve
             )
             .unwrap();
+            if let Some((top, end)) = self.relocate {
+                write!(
+                    out,
+                    "\n/// Where the original's address `a` is here. Its data, and the memory \
+                     past it, are\n/// in `__MEMORY`; below the top of its stack are this \
+                     module's own stack frames.\n\
+                     fn __at(a: usize) -> usize {{\n    \
+                     if a >= {top} && a < {end} {{\n        \
+                     (&raw mut __MEMORY) as usize + a\n    \
+                     }} else {{\n        \
+                     a\n    \
+                     }}\n\
+                     }}\n"
+                )
+                .unwrap();
+                if !self.image.is_empty() {
+                    out.push_str(
+                        "\n/// The original's data segments, laid where its code expects \
+                         them.\nunsafe fn __image() {\n    \
+                         let memory = unsafe { &mut *(&raw mut __MEMORY) };\n",
+                    );
+                    for (at, run) in &self.image {
+                        let bytes: String = run.iter().map(|b| format!("\\x{b:02x}")).collect();
+                        writeln!(
+                            out,
+                            "    memory[{at}..{}].copy_from_slice(b\"{bytes}\");",
+                            *at as usize + run.len()
+                        )
+                        .unwrap();
+                    }
+                    out.push_str("}\n");
+                }
+            }
         }
         if self.helpers.contains("frame") {
             out.push_str(
@@ -1005,6 +1097,7 @@ impl<'f, 'a> Func<'f, 'a> {
         };
         if self.is_main {
             text.push_str("#[fprime_main]\npub fn main() {\n");
+            text.push_str(IMAGE_MARK);
         } else {
             writeln!(
                 text,
@@ -1520,7 +1613,11 @@ impl<'f, 'a> Func<'f, 'a> {
         match place {
             Place::Abs(a) => {
                 self.file.helpers.insert("absolute");
-                format!("{a}")
+                if self.file.relocate.is_some() {
+                    format!("__at({a})")
+                } else {
+                    format!("{a}")
+                }
             }
             Place::Frame(f, o) => {
                 let lo = self.frames.get(f).map_or(*o, |e| e.0);
@@ -1533,10 +1630,15 @@ impl<'f, 'a> Func<'f, 'a> {
                 // Computed, so perhaps one of the original's addresses.
                 self.file.helpers.insert("absolute");
                 let r = self.expr(p, Some(&Rt::Int(IntegerKind::U32)));
-                if *off == 0 {
+                let address = if *off == 0 {
                     format!("{} as usize", r.before_angle(CAST))
                 } else {
                     format!("{} as usize + {off}", r.before_angle(CAST))
+                };
+                if self.file.relocate.is_some() {
+                    format!("__at({address})")
+                } else {
+                    address
                 }
             }
         }
@@ -1649,14 +1751,19 @@ impl<'f, 'a> Func<'f, 'a> {
                 args,
                 returns,
             } => {
-                let (params, name) = match self.file.raw_imports.get(import) {
-                    Some(raw) => (raw.params.clone(), raw.ident(*import)),
-                    None => (vec![], format!("import{import}")),
+                let (params, name, pointers) = match self.file.raw_imports.get(import) {
+                    Some(raw) => (raw.params.clone(), raw.ident(*import), raw.pointers()),
+                    None => (vec![], format!("import{import}"), &[][..]),
                 };
+                let relocating = self.file.relocate.is_some();
                 let args: Vec<String> = args
                     .iter()
                     .enumerate()
                     .map(|(i, a)| {
+                        if relocating && pointers.contains(&i) {
+                            let r = self.expr(a, Some(&Rt::Int(IntegerKind::U32)));
+                            return format!("__at({} as usize) as i32", r.before_angle(CAST));
+                        }
                         let ty = params.get(i).copied().unwrap_or(a.ty());
                         self.expr(a, Some(&wasm_rt(ty))).text
                     })

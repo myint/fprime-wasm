@@ -709,19 +709,17 @@ impl<'m> Exec<'m> {
         }
     }
 
-    fn type_of_index(&self, _type_index: u32) -> FuncType {
-        // `call_indirect` names a type by index into the type section, which the reader
-        // does not keep. The functions in the table carry their own; any of them will do,
-        // since validation requires the call to match.
-        for slot in self.module.table.iter().flatten() {
-            if let Some(ty) = self.module.func_type(*slot) {
-                return ty.clone();
-            }
-        }
-        FuncType {
-            params: vec![],
-            results: vec![],
-        }
+    fn type_of_index(&self, type_index: u32) -> FuncType {
+        // Validation checks the index; nothing requires any function in the table to
+        // have that type, so the table's are no stand-in for it.
+        self.module
+            .types
+            .get(type_index as usize)
+            .cloned()
+            .unwrap_or(FuncType {
+                params: vec![],
+                results: vec![],
+            })
     }
 
     fn current_results(&self) -> usize {

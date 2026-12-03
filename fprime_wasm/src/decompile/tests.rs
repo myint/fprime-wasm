@@ -1783,3 +1783,56 @@ fn a_frame_copy_keeps_the_stack_pointers_alignment() {
         "{source}"
     );
 }
+
+#[test]
+fn an_indirect_call_takes_its_own_types_arguments() {
+    // From fuzzing (smith:1300878965): the call's signature was taken from a function
+    // in the table, which need not have it. With none of its arguments taken, the `7`
+    // stood in for its result here; in the fuzzer's module a leftover `i64` reached a
+    // 32-bit shift, whose byte view then indexed past its four bytes.
+    let wat = r#"
+(module
+  (type $none (func))
+  (type $id (func (param i64) (result i64)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (table 1 funcref)
+  (elem (i32.const 0) $f)
+  (memory 1)
+  (func $f)
+  (func (export "main")
+    (call $rsleep (call_indirect (type $id) (i64.const 7) (i32.const 0)))))
+"#;
+    let source = decompiled(wat, None).expect("decompiles");
+    assert!(source.contains("call_indirect"), "{source}");
+    assert!(!source.contains("rsleep(7)"), "{source}");
+}
+
+#[test]
+fn raw_code_finds_the_originals_data_at_its_addresses() {
+    // From fuzzing (seed 1300018578): once memory was lost track of, a constant command
+    // in a data segment was sent raw from the original's address, where the recompiled
+    // module keeps something else. That memory is now `__MEMORY`, laid out with the
+    // original's data, and the original's addresses are looked up in it.
+    let wat = r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (global $sp (mut i32) (i32.const 1024))
+  (func (export "main") (param $p i32)
+    ;; Somewhere unknown: everything memory held is forgotten.
+    (i32.store (local.get $p) (i32.const 0))
+    (drop (call $cmd (i32.const 2048) (i32.const 13))))
+  (data (i32.const 2048) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+    let source = decompiled(wat, Some(&dictionary())).expect("decompiles");
+    assert!(
+        source.contains("cmd(__at(2048 as usize) as i32, 13)"),
+        "{source}"
+    );
+    assert!(source.contains("unsafe { __image() };"), "{source}");
+    assert!(
+        source.contains("memory[2048..2061].copy_from_slice(b\"\\x00\\x00\\x0a\\x11"),
+        "{source}"
+    );
+    assert!(source.contains("if a >= 1024 && a < 65536"), "{source}");
+}

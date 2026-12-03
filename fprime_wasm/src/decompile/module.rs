@@ -221,6 +221,8 @@ pub struct Module {
     pub memory_bytes: u64,
     /// Function table, for `call_indirect`.
     pub table: Vec<Option<u32>>,
+    /// The type section, which `call_indirect` names its signature by.
+    pub types: Vec<FuncType>,
 }
 
 /// What a function index refers to.
@@ -455,6 +457,7 @@ pub fn read(bytes: &[u8]) -> Result<Module> {
         }
     }
 
+    module.types = types;
     Ok(module)
 }
 
