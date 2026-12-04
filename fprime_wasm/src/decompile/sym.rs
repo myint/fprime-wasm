@@ -107,29 +107,56 @@ impl Sym {
         list.into_iter().flatten()
     }
 
-    /// Call `f` on this value and everything in it, in pre-order, once per distinct node:
-    /// a value shared at several places in it (`x * x`) is visited the first time only,
-    /// so the walk is linear in the DAG rather than in the tree it spells. For how often
-    /// each one occurs, see [`Sym::walk_counted`].
+    /// Call `f` on this value and everything in it, in pre-order. A value shared at several
+    /// places in it (`x * x`) may be visited more than once, but past the first
+    /// [`PLAIN_WALK`] nodes each is visited at most once more, so the walk is linear in
+    /// the DAG rather than in the tree it spells. `f` must not care how often it sees a
+    /// node; for how often each one occurs, see [`Sym::walk_counted`].
     pub fn walk(&self, f: &mut dyn FnMut(&Sym)) {
-        fn go(s: &Sym, f: &mut dyn FnMut(&Sym), seen: &mut HashSet<*const Sym>) {
+        fn go(s: &Sym, f: &mut dyn FnMut(&Sym), left: &mut usize, seen: &mut PtrSet) {
             f(s);
-            for a in s.operands() {
-                // Only a node with more than one owner can be reached twice.
-                if Rc::strong_count(a) == 1 || seen.insert(Rc::as_ptr(a)) {
-                    go(a, f, seen);
+            *left = left.saturating_sub(1);
+            // Only a node with more than one owner can be reached twice. Small values are
+            // walked as trees: tracking what was seen costs more than seeing again.
+            let mut visit = |a: &S, left: &mut usize| {
+                if *left > 0 || Rc::strong_count(a) == 1 || seen.insert(Rc::as_ptr(a)) {
+                    go(a, f, left, seen);
                 }
+            };
+            match s {
+                Sym::Un(_, _, a) | Sym::Bswap(_, _, a) => visit(a, left),
+                Sym::Bin(_, _, a, b) => {
+                    visit(a, left);
+                    visit(b, left);
+                }
+                Sym::Select(c, a, b) => {
+                    visit(c, left);
+                    visit(a, left);
+                    visit(b, left);
+                }
+                _ => {}
             }
         }
-        go(self, f, &mut HashSet::new());
+        let mut left = PLAIN_WALK;
+        go(self, f, &mut left, &mut PtrSet::default());
     }
 
-    /// Call `f` once on each distinct node of this value, with how many times it occurs
-    /// in the tree the value spells (saturating), in time linear in the DAG.
+    /// Call `f` on the distinct nodes of this value, with how many times each occurs in
+    /// the tree the value spells (saturating; a node may be reported in several calls whose
+    /// counts add up to that), in time linear in the DAG.
     pub fn walk_counted(&self, f: &mut dyn FnMut(&Sym, usize)) {
+        if spelled_size_of(self, PLAIN_WALK) <= PLAIN_WALK {
+            fn go(s: &Sym, f: &mut dyn FnMut(&Sym, usize)) {
+                f(s, 1);
+                for a in s.operands() {
+                    go(a, f);
+                }
+            }
+            return go(self, f);
+        }
         // Nodes in post-order, so that each comes after everything that contains it once
         // the order is reversed.
-        fn order<'a>(s: &'a Sym, index: &mut HashMap<*const Sym, usize>, nodes: &mut Vec<&'a Sym>) {
+        fn order<'a>(s: &'a Sym, index: &mut PtrMap<usize>, nodes: &mut Vec<&'a Sym>) {
             for a in s.operands() {
                 if !index.contains_key(&Rc::as_ptr(a)) {
                     order(a, index, nodes);
@@ -138,7 +165,7 @@ impl Sym {
             index.insert(s as *const Sym, nodes.len());
             nodes.push(s);
         }
-        let mut index = HashMap::new();
+        let mut index = PtrMap::default();
         let mut nodes = Vec::new();
         order(self, &mut index, &mut nodes);
         let mut count = vec![0usize; nodes.len()];
@@ -461,30 +488,56 @@ fn low_bits(value: &Sym, depth: u32) -> Option<i64> {
     }
 }
 
-/// How many nodes `s` spells out as a tree, or something past `cap` if that is more: in
-/// time linear in its DAG, at most.
-pub fn spelled_size(s: &S, cap: usize) -> usize {
-    fn go(s: &Sym, cap: usize, memo: &mut HashMap<*const Sym, usize>) -> usize {
-        let mut n = 1usize;
-        for a in s.operands() {
-            let m = if Rc::strong_count(a) == 1 {
-                go(a, cap, memo)
-            } else if let Some(m) = memo.get(&Rc::as_ptr(a)) {
-                *m
-            } else {
-                let m = go(a, cap, memo);
-                memo.insert(Rc::as_ptr(a), m);
-                m
-            };
-            n = n.saturating_add(m);
-            if n > cap {
-                return n;
-            }
-        }
-        n
+/// Hashes a node's address: as cheap as hashing gets, and addresses are already spread.
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    fn finish(&self) -> u64 {
+        self.0
     }
-    go(s, cap, &mut HashMap::new())
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 << 8 | u64::from(*b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        // The multiply carries every bit of the address into the high half; the rotation
+        // brings those down to the low bits a table indexes by.
+        self.0 = (n as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(32);
+    }
 }
+
+type PtrBuild = std::hash::BuildHasherDefault<PtrHasher>;
+type PtrSet = HashSet<*const Sym, PtrBuild>;
+type PtrMap<V> = HashMap<*const Sym, V, PtrBuild>;
+
+/// How many nodes `s` spells out as a tree, or `cap + 1` if that is more: in time
+/// linear in `cap`, at most.
+pub fn spelled_size(s: &S, cap: usize) -> usize {
+    spelled_size_of(s, cap)
+}
+
+fn spelled_size_of(s: &Sym, cap: usize) -> usize {
+    // Each node visited spends one of `left`, so this stops after `cap + 1` of them.
+    fn go(s: &Sym, left: &mut usize) {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
+        for a in s.operands() {
+            go(a, left);
+        }
+    }
+    let mut left = cap + 1;
+    go(s, &mut left);
+    cap + 1 - left
+}
+
+/// Nodes of a value walked as a tree before shared ones are tracked.
+const PLAIN_WALK: usize = 1024;
 
 /// Structural equality, as `==` is, but in time linear in the nodes of `a` and `b`
 /// rather than in the trees they spell: a value reused (`x * x`, sixty deep) is a small
