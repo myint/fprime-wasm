@@ -28,11 +28,62 @@ pub fn expand_edges(body: &mut Vec<Stmt>, edges: &[Vec<Stmt>]) {
     *body = out;
 }
 
+/// Whether `a` and `b` are the same statements, comparing values with [`sym::equal`]:
+/// spelling them out (`Debug`) or `==` would take time exponential in how often a value
+/// reuses another.
+fn same_stmts(a: &[Stmt], b: &[Stmt]) -> bool {
+    fn values(a: &[S], b: &[S]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sym::equal(x, y))
+    }
+    fn place(a: &Place, b: &Place) -> bool {
+        match (a, b) {
+            (Place::Dyn(p, o), Place::Dyn(q, n)) => o == n && sym::equal(p, q),
+            (Place::Dyn(..), _) | (_, Place::Dyn(..)) => false,
+            _ => a == b,
+        }
+    }
+    fn stmt(a: &Stmt, b: &Stmt) -> bool {
+        use Stmt::*;
+        match (a, b) {
+            (Let(v, x), Let(w, y)) | (Assign(v, x), Assign(w, y)) => v == w && sym::equal(x, y),
+            (Load(v, p, k), Load(w, q, j)) => v == w && k == j && place(p, q),
+            (Store(p, t, n, x), Store(q, u, m, y)) => {
+                t == u && n == m && place(p, q) && sym::equal(x, y)
+            }
+            (Host(c), Host(d)) => c == d,
+            (If(c, x1, x2), If(d, y1, y2)) => {
+                sym::equal(c, d) && same_stmts(x1, y1) && same_stmts(x2, y2)
+            }
+            (Block(l, x), Block(m, y)) | (Loop(l, x), Loop(m, y)) => l == m && same_stmts(x, y),
+            (For(l, v, c, x), For(m, w, d, y)) => l == m && v == w && c == d && same_stmts(x, y),
+            (Break(l), Break(m)) | (Continue(l), Continue(m)) => l == m,
+            (Return(x), Return(y)) => values(x, y),
+            (Panic(x), Panic(y)) => x == y,
+            (Exit(x), Exit(y)) => sym::equal(x, y),
+            (Trap(x), Trap(y)) => x == y,
+            (Edge(x), Edge(y)) => x == y,
+            (Match(c, x, xd), Match(d, y, yd)) => {
+                sym::equal(c, d)
+                    && x.len() == y.len()
+                    && x.iter()
+                        .zip(y)
+                        .all(|((k, xs), (j, ys))| k == j && same_stmts(xs, ys))
+                    && same_stmts(xd, yd)
+            }
+            (Call(f, x, v), Call(g, y, w)) => f == g && v == w && values(x, y),
+            (GlobalSet(g, x), GlobalSet(h, y)) => g == h && sym::equal(x, y),
+            (Intrinsic(v, n, x), Intrinsic(w, m, y)) => v == w && n == m && values(x, y),
+            _ => false,
+        }
+    }
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| stmt(x, y))
+}
+
 /// `memory` is the linear memory the module declares, in bytes: a store past it traps,
 /// which is something the sequence does, not a value to fold away.
 pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], vars: &mut Vec<Var>, memory: u64) {
     for _ in 0..8 {
-        let before = format!("{body:?}");
+        let before = body.clone();
         simplify(body);
         // Returning from inside a loop that ends the function is leaving the loop.
         if let Some(Stmt::Loop(l, looped)) = body.last_mut() {
@@ -41,7 +92,7 @@ pub fn tidy(body: &mut Vec<Stmt>, calls: &[HostCall], vars: &mut Vec<Var>, memor
         }
         dead_stores(body, calls, memory);
         dead_vars(body, calls);
-        if format!("{body:?}") == before {
+        if same_stmts(body, &before) {
             break;
         }
     }
@@ -317,14 +368,15 @@ pub fn refs(stmts: &[Stmt], calls: &[HostCall]) -> HashMap<Bound, usize> {
             *refs.entry(Bound::Var(*v)).or_default() += 1;
         }
         values(stmt, calls, &mut |s| {
-            s.walk(&mut |x| {
+            s.walk_counted(&mut |x, n| {
                 let bound = match x {
                     Sym::Var(v, _) => Bound::Var(*v),
                     Sym::Status(c) => Bound::Status(*c),
                     Sym::Value(b, ..) | Sym::Raw(b, ..) => Bound::Buf(*b),
                     _ => return,
                 };
-                *refs.entry(bound).or_default() += 1;
+                let r = refs.entry(bound).or_default();
+                *r = r.saturating_add(n);
             })
         });
     });
@@ -1097,9 +1149,10 @@ pub fn var_uses(body: &[Stmt], calls: &[HostCall]) -> HashMap<VarId, usize> {
     let mut uses: HashMap<VarId, usize> = HashMap::new();
     walk(body, &mut |stmt| {
         values(stmt, calls, &mut |s| {
-            s.walk(&mut |v| {
+            s.walk_counted(&mut |v, n| {
                 if let Sym::Var(id, _) = v {
-                    *uses.entry(*id).or_default() += 1;
+                    let u = uses.entry(*id).or_default();
+                    *u = u.saturating_add(n);
                 }
             })
         })

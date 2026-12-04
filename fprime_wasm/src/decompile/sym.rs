@@ -9,7 +9,7 @@
 //! [`Sym::Bswap`] — whatever instructions computed it.
 
 use super::module::{BinOp, Ty, UnOp};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub type S = Rc<Sym>;
@@ -96,21 +96,62 @@ impl Sym {
         })
     }
 
-    /// Every sub-value, this one included, depth first.
+    /// The operands of this node, in order.
+    fn operands(&self) -> impl Iterator<Item = &S> {
+        let list = match self {
+            Sym::Un(_, _, a) | Sym::Bswap(_, _, a) => [Some(a), None, None],
+            Sym::Bin(_, _, a, b) => [Some(a), Some(b), None],
+            Sym::Select(c, a, b) => [Some(c), Some(a), Some(b)],
+            _ => [None, None, None],
+        };
+        list.into_iter().flatten()
+    }
+
+    /// Call `f` on this value and everything in it, in pre-order, once per distinct node:
+    /// a value shared at several places in it (`x * x`) is visited the first time only,
+    /// so the walk is linear in the DAG rather than in the tree it spells. For how often
+    /// each one occurs, see [`Sym::walk_counted`].
     pub fn walk(&self, f: &mut dyn FnMut(&Sym)) {
-        f(self);
-        match self {
-            Sym::Un(_, _, a) | Sym::Bswap(_, _, a) => a.walk(f),
-            Sym::Bin(_, _, a, b) => {
-                a.walk(f);
-                b.walk(f);
+        fn go(s: &Sym, f: &mut dyn FnMut(&Sym), seen: &mut HashSet<*const Sym>) {
+            f(s);
+            for a in s.operands() {
+                // Only a node with more than one owner can be reached twice.
+                if Rc::strong_count(a) == 1 || seen.insert(Rc::as_ptr(a)) {
+                    go(a, f, seen);
+                }
             }
-            Sym::Select(c, a, b) => {
-                c.walk(f);
-                a.walk(f);
-                b.walk(f);
+        }
+        go(self, f, &mut HashSet::new());
+    }
+
+    /// Call `f` once on each distinct node of this value, with how many times it occurs
+    /// in the tree the value spells (saturating), in time linear in the DAG.
+    pub fn walk_counted(&self, f: &mut dyn FnMut(&Sym, usize)) {
+        // Nodes in post-order, so that each comes after everything that contains it once
+        // the order is reversed.
+        fn order<'a>(s: &'a Sym, index: &mut HashMap<*const Sym, usize>, nodes: &mut Vec<&'a Sym>) {
+            for a in s.operands() {
+                if !index.contains_key(&Rc::as_ptr(a)) {
+                    order(a, index, nodes);
+                }
             }
-            _ => {}
+            index.insert(s as *const Sym, nodes.len());
+            nodes.push(s);
+        }
+        let mut index = HashMap::new();
+        let mut nodes = Vec::new();
+        order(self, &mut index, &mut nodes);
+        let mut count = vec![0usize; nodes.len()];
+        *count.last_mut().expect("the root") = 1;
+        for i in (0..nodes.len()).rev() {
+            let n = count[i];
+            for a in nodes[i].operands() {
+                let j = index[&Rc::as_ptr(a)];
+                count[j] = count[j].saturating_add(n);
+            }
+        }
+        for (node, n) in nodes.iter().zip(count) {
+            f(node, n);
         }
     }
 
@@ -418,6 +459,31 @@ fn low_bits(value: &Sym, depth: u32) -> Option<i64> {
         }
         _ => None,
     }
+}
+
+/// How many nodes `s` spells out as a tree, or something past `cap` if that is more: in
+/// time linear in its DAG, at most.
+pub fn spelled_size(s: &S, cap: usize) -> usize {
+    fn go(s: &Sym, cap: usize, memo: &mut HashMap<*const Sym, usize>) -> usize {
+        let mut n = 1usize;
+        for a in s.operands() {
+            let m = if Rc::strong_count(a) == 1 {
+                go(a, cap, memo)
+            } else if let Some(m) = memo.get(&Rc::as_ptr(a)) {
+                *m
+            } else {
+                let m = go(a, cap, memo);
+                memo.insert(Rc::as_ptr(a), m);
+                m
+            };
+            n = n.saturating_add(m);
+            if n > cap {
+                return n;
+            }
+        }
+        n
+    }
+    go(s, cap, &mut HashMap::new())
 }
 
 /// Structural equality, as `==` is, but in time linear in the nodes of `a` and `b`

@@ -1836,3 +1836,53 @@ fn raw_code_finds_the_originals_data_at_its_addresses() {
     );
     assert!(source.contains("if a >= 1024 && a < 65536"), "{source}");
 }
+
+#[test]
+fn a_value_squared_over_and_over_is_named_not_spelled_out() {
+    // From fuzzing (mutate:1500766192, mutate:1500582912): a value built from reused
+    // ones is a small DAG that spells an exponential tree. Comparing passes by their
+    // `Debug` text, counting reads by walking the tree, and printing it each took that
+    // long. A value that big is now bound to a variable where it is computed, whichever
+    // way it was reused: a local, a global, memory.
+    let through = [
+        (
+            "(local $x i64) (local.set $x (local.get $p))",
+            "(local.set $x (i64.mul (local.get $x) (local.get $x)))",
+            "(local.get $x)",
+        ),
+        (
+            "(global.set $g (local.get $p))",
+            "(global.set $g (i64.mul (global.get $g) (global.get $g)))",
+            "(global.get $g)",
+        ),
+        (
+            "(i64.store (i32.const 64) (local.get $p))",
+            "(i64.store (i32.const 64) (i64.mul (i64.load (i32.const 64)) (i64.load (i32.const 64))))",
+            "(i64.load (i32.const 64))",
+        ),
+    ];
+    for (init, square, result) in through {
+        let squares = format!("{square}\n").repeat(60);
+        let wat = format!(
+            r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (global $g (mut i64) (i64.const 0))
+  (func (export "main") (param $p i64)
+    {init}
+    {squares}
+    (call $rsleep {result})))
+"#
+        );
+        let begun = std::time::Instant::now();
+        let source = decompiled(&wat, None).expect("decompiles");
+        assert!(
+            begun.elapsed().as_secs() < 10,
+            "{init}: took {:?}",
+            begun.elapsed()
+        );
+        assert!(source.len() < 100_000, "{init}: {} bytes", source.len());
+        assert!(source.contains("rsleep("), "{source}");
+    }
+}

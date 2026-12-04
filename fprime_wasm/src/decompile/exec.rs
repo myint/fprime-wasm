@@ -23,6 +23,8 @@ const MAX_LOOP_PASSES: usize = 8;
 const MAX_INLINE_DEPTH: usize = 12;
 /// Instructions above which a function is decompiled on its own rather than inlined.
 const MAX_INLINE_SIZE: usize = 1500;
+/// Nodes a computed value may spell out before it is bound to a temporary.
+const MAX_SPELLED: usize = 256;
 /// Nested `select`s split when decoding one command.
 const MAX_SPLITS: usize = 4;
 /// Iterations a loop with a known trip count is unrolled for, at most.
@@ -426,6 +428,19 @@ impl<'m> Exec<'m> {
         (v, Rc::new(Sym::Var(v, ty)))
     }
 
+    /// `v`, or a temporary bound to it if spelling it out would take more than
+    /// [`MAX_SPELLED`] nodes. A value built from reused ones (`x * x`, over and over,
+    /// through a local, a global or memory) is a small DAG that spells an enormous tree,
+    /// which every pass that walks it and the printed source would take in full.
+    fn named(&mut self, v: S, out: &mut Vec<Stmt>) -> S {
+        if sym::spelled_size(&v, MAX_SPELLED) <= MAX_SPELLED {
+            return v;
+        }
+        let (t, tv) = self.temp(v.ty());
+        out.push(Stmt::Let(t, v));
+        tv
+    }
+
     /// Bytes the paths into the last merge disagreed on, which nothing has forgotten
     /// since: on each path, what that path's memory held there, assigned to a variable at
     /// the end of the path, as a merged stack value is. LLVM reads a value two branches
@@ -543,10 +558,12 @@ impl<'m> Exec<'m> {
             }
             Op::LocalSet(i) => {
                 let v = self.pop(st);
+                let v = self.named(v, out);
                 st.locals[*i as usize] = v;
             }
             Op::LocalTee(i) => {
                 let v = self.pop(st);
+                let v = self.named(v, out);
                 st.locals[*i as usize] = v.clone();
                 st.stack.push(v);
             }
@@ -568,16 +585,19 @@ impl<'m> Exec<'m> {
                 let c = self.pop(st);
                 let b = self.pop(st);
                 let a = self.pop(st);
-                st.stack.push(sym::select(c, a, b));
+                let v = self.named(sym::select(c, a, b), out);
+                st.stack.push(v);
             }
             Op::Un(ty, op) => {
                 let a = self.pop(st);
-                st.stack.push(sym::un(*ty, *op, a));
+                let v = self.named(sym::un(*ty, *op, a), out);
+                st.stack.push(v);
             }
             Op::Bin(ty, op) => {
                 let b = self.pop(st);
                 let a = self.pop(st);
-                st.stack.push(sym::bin(*ty, *op, a, b));
+                let v = self.named(sym::bin(*ty, *op, a, b), out);
+                st.stack.push(v);
             }
             Op::Load(kind, offset) => {
                 let pointer = self.pop(st);
