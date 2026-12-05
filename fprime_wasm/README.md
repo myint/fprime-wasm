@@ -177,6 +177,25 @@ What does not come back:
 Release builds decompile best, since that is where the constants have been
 folded. A `--debug` build comes back mostly as low-level code.
 
+### With a symbol file
+
+A module keeps no names, but its `spacewasm` symbol file does. `spacewasm link`, used
+as the Cargo linker, writes `<bin>.sym` (in `target/wasm32v1-none/release/deps/`) when
+the profile has `debug = true` and `strip = false`; `spacewasm split` writes one too.
+`decompile` reads `<module>.sym` beside the module, or in the `deps/` directory beside
+it, without being asked; `--symbols <path>` names another, and `--no-symbols` ignores
+them. With one:
+
+* each call to the spacecraft says the line of the source that made it, as a
+  `// line 35` comment (with the file, for a call made from another one);
+* serial port handles, received values, channel and parameter values, times and
+  command responses are named as the source named them, when exactly one variable
+  declared on the call's line fits;
+* functions decompiled alongside `main` take their source names and parameter names.
+
+Loop counters, flags and other values the optimiser computed keep made-up names: no
+call ties them to a line. A symbol file for another build of the module is refused.
+
 [How the decompiler works](src/decompile/README.md), with worked examples.
 
 ## `sequencer.toml`

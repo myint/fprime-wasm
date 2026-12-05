@@ -236,6 +236,9 @@ pub struct HostCall {
     /// The status was checked by the library and not by the sequence: a command sent in
     /// `FailMode::Checked`, a channel read that panics if invalid.
     pub checked: bool,
+    /// The code offset of the `call` in the decompiled function that made it, directly
+    /// or through what was inlined: what a symbol file resolves to a source line.
+    pub site: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

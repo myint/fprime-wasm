@@ -33,6 +33,17 @@ pub fn ident(name: &str) -> String {
     }
 }
 
+/// Whether `name` can be printed as a binding as it is: an identifier, not a keyword.
+fn is_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name != "_"
+        && !KEYWORDS.contains(&name)
+}
+
 /// `CommandsDispatched` → `commands_dispatched`, for naming what a read returned.
 pub fn snake(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
@@ -359,6 +370,13 @@ pub struct File<'a> {
     relocate: Option<(u64, u64)>,
     /// The original's data segments, as runs of bytes, to lay into `__MEMORY`.
     image: Vec<(u32, Vec<u8>)>,
+    /// The symbol file, when one was given.
+    symbols: Option<&'a super::Symbols>,
+    /// Each decompiled function besides `main`: its name, and its parameters' names when
+    /// the symbol file had them.
+    helpers_named: HashMap<u32, (String, Option<Vec<String>>)>,
+    /// The source line of each host call, as the comment after it says it.
+    notes: HashMap<CallId, String>,
 }
 
 impl<'a> File<'a> {
@@ -369,6 +387,7 @@ impl<'a> File<'a> {
         crate_name: String,
         source_name: String,
         warnings: Vec<String>,
+        symbols: Option<&'a super::Symbols>,
     ) -> File<'a> {
         File {
             vars,
@@ -383,6 +402,9 @@ impl<'a> File<'a> {
             reserve: 0,
             relocate: None,
             image: Vec::new(),
+            symbols,
+            helpers_named: HashMap::new(),
+            notes: HashMap::new(),
         }
     }
 
@@ -438,6 +460,8 @@ impl<'a> File<'a> {
             }
         }
 
+        self.name_helpers(module, functions, main);
+        let primary = self.note_lines();
         let mut bodies = Vec::new();
         for f in functions {
             let mut r = Func::new(self, f, f.index == main);
@@ -471,12 +495,38 @@ impl<'a> File<'a> {
         )
         .unwrap();
         writeln!(out, "//!").unwrap();
-        writeln!(
-            out,
-            "//! Names, comments and the original structure are gone: what is here is what the"
-        )
-        .unwrap();
-        writeln!(out, "//! module does, written back in the sequencing DSL.").unwrap();
+        if self.symbols.is_some() {
+            writeln!(
+                out,
+                "//! Comments and the original structure are gone: what is here is what the"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "//! module does, written back in the sequencing DSL. Names the symbol"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "//! file gave are the source's, and each call to the spacecraft says which line"
+            )
+            .unwrap();
+            match &primary {
+                Some(primary) => writeln!(
+                    out,
+                    "//! of the source made it: of `{primary}`, unless it names another."
+                )
+                .unwrap(),
+                None => writeln!(out, "//! of the source made it.").unwrap(),
+            }
+        } else {
+            writeln!(
+                out,
+                "//! Names, comments and the original structure are gone: what is here is what the"
+            )
+            .unwrap();
+            writeln!(out, "//! module does, written back in the sequencing DSL.").unwrap();
+        }
         if !self.warnings.is_empty() {
             writeln!(out, "//!").unwrap();
             writeln!(out, "//! Not everything could be lifted:").unwrap();
@@ -499,6 +549,83 @@ impl<'a> File<'a> {
         }
         out.push_str(&self.support());
         out
+    }
+
+    /// Names for the functions decompiled alongside `main`: the source's, from the symbol
+    /// file, made unique; otherwise `func_<index>`.
+    fn name_helpers(
+        &mut self,
+        module: &super::module::Module,
+        functions: &[Decompiled],
+        main: u32,
+    ) {
+        let mut taken: HashSet<String> = HashSet::from(["main".to_string()]);
+        for f in functions.iter().filter(|f| f.index != main) {
+            let source = self.symbols.and_then(|symbols| {
+                let code = &module.function(f.index)?.code;
+                let (name, params) = symbols.function(code.start)?;
+                let base = snake(super::symbols::last_segment(name));
+                let params = params
+                    .filter(|p| p.len() == f.params.len())
+                    .map(|p| p.iter().map(|n| snake(n)).collect::<Vec<_>>());
+                Some((base, params))
+            });
+            let (base, params) = match source {
+                // `__`-prefixed names are the support code's.
+                Some((base, params)) if !base.starts_with("__") => (base, params),
+                _ => (format!("func_{}", f.index), None),
+            };
+            let mut name = base.clone();
+            let mut n = 1;
+            while !taken.insert(name.clone()) {
+                name = format!("{base}_{n}");
+                n += 1;
+            }
+            self.helpers_named.insert(f.index, (name, params));
+        }
+    }
+
+    /// The comment for each host call: `line 12`, in the file most calls were made from,
+    /// which it returns, and otherwise `path/to/file.rs:12`.
+    fn note_lines(&mut self) -> Option<String> {
+        let symbols = self.symbols?;
+        let lines: Vec<(CallId, super::symbols::Line)> = self
+            .calls
+            .iter()
+            .enumerate()
+            .filter_map(|(c, call)| Some((c, symbols.line(call.site?)?)))
+            .collect();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for (_, line) in &lines {
+            *counts.entry(line.file.as_str()).or_default() += 1;
+        }
+        let primary = counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(file, _)| file.to_string());
+        for (c, line) in &lines {
+            let note = if Some(&line.file) == primary.as_ref() {
+                format!("line {}", line.line)
+            } else {
+                symbols.display(line)
+            };
+            // One comment line, whatever a path holds.
+            let note = note
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            self.notes.insert(*c, note);
+        }
+        primary.map(|file| {
+            let shown = symbols.display(&super::symbols::Line { file, line: 0 });
+            shown.trim_end_matches(":0").to_string()
+        })
+    }
+
+    fn helper_name(&self, index: u32) -> String {
+        self.helpers_named
+            .get(&index)
+            .map_or_else(|| format!("func_{index}"), |(name, _)| name.clone())
     }
 
     fn support(&self) -> String {
@@ -632,6 +759,10 @@ fn global_helper(g: u32) -> &'static str {
 struct Func<'f, 'a> {
     file: &'f mut File<'a>,
     is_main: bool,
+    /// The function's index, for what the symbol file says about it.
+    index: Option<u32>,
+    /// Source lines of the calls the next line printed makes, to say after it.
+    pending: Vec<String>,
     names: HashMap<Binding, String>,
     taken: HashSet<String>,
     var_rt: HashMap<VarId, Rt>,
@@ -642,6 +773,8 @@ struct Func<'f, 'a> {
     frames: BTreeMap<u32, (i32, i32)>,
     /// `serial_in!`/`serial_out!` handles to declare up front.
     ports: BTreeMap<String, String>,
+    /// Each port's handle, by whether it sends and its index.
+    port_names: HashMap<(bool, i64), String>,
     modes: HashMap<CallId, Mode>,
     loops: HashSet<LabelId>,
     /// Labels a `break` or `continue` names: the rest go unnamed.
@@ -667,6 +800,8 @@ impl<'f, 'a> Func<'f, 'a> {
         let mut r = Func {
             file,
             is_main,
+            index: Some(f.index),
+            pending: Vec::new(),
             names: HashMap::new(),
             taken: HashSet::new(),
             var_rt: HashMap::new(),
@@ -675,6 +810,7 @@ impl<'f, 'a> Func<'f, 'a> {
             read_vars: HashSet::new(),
             frames: BTreeMap::new(),
             ports: BTreeMap::new(),
+            port_names: HashMap::new(),
             modes: HashMap::new(),
             loops: HashSet::new(),
             named: HashSet::new(),
@@ -686,6 +822,13 @@ impl<'f, 'a> Func<'f, 'a> {
             out: String::new(),
             depth: 0,
         };
+        // Parameters by the source's names, when the symbol file had them all.
+        for (i, v) in f.params.iter().enumerate() {
+            if let Some(name) = r.source_param(i as u32).filter(|n| is_ident(n)) {
+                let name = r.fresh(&name, false);
+                r.names.insert(Binding::Var(*v), name);
+            }
+        }
         r.survey(&f.body);
         r.scopes(&f.body);
         r
@@ -981,6 +1124,11 @@ impl<'f, 'a> Func<'f, 'a> {
             if call.is_some_and(|c| self.inlined.contains(&c)) {
                 continue;
             }
+            if let Some(name) = self.source_name(binding) {
+                let name = self.fresh(&name, false);
+                self.names.insert(binding, name);
+                continue;
+            }
             let base = match binding {
                 Binding::Var(v) => match self.file.vars[v].kind {
                     VarKind::Temp => "t".to_string(),
@@ -1051,6 +1199,51 @@ impl<'f, 'a> Func<'f, 'a> {
         }
     }
 
+    /// What the source called parameter `i` of this function, from the symbol file.
+    fn source_param(&self, i: u32) -> Option<String> {
+        let f = self.index?;
+        let (_, params) = self.file.helpers_named.get(&f)?;
+        params.as_ref()?.get(i as usize).cloned()
+    }
+
+    /// The variable the source bound what `binding` holds to, from the symbol file: the
+    /// one variable declared on the line of its call whose type fits.
+    fn source_name(&self, binding: Binding) -> Option<String> {
+        let symbols = self.file.symbols?;
+        let (c, want): (CallId, &[&str]) = match binding {
+            Binding::Status(c) => (c, &["CmdResponse"]),
+            Binding::Buf(b) => {
+                let buf = &self.bufs()[b];
+                let want: &[&str] = match (&self.calls()[buf.call].kind, buf.role) {
+                    (HostKind::Telemetry { .. }, BufRole::Value)
+                    | (HostKind::Parameter { .. }, BufRole::Value)
+                    | (HostKind::SerialRecv { .. }, BufRole::Data) => &[],
+                    (HostKind::Time(_), _) => &["TimeValue"],
+                    _ => return None,
+                };
+                (buf.call, want)
+            }
+            Binding::Var(_) => return None,
+        };
+        let line = symbols.line(self.calls()[c].site?)?;
+        let locals = symbols.locals(&line);
+        // A value of a dictionary type: whatever the declared type, as long as it is not
+        // one of the DSL's handles or a time, which a value is not.
+        let fits = |ty: Option<&str>| match ty {
+            Some(ty) if !want.is_empty() => want.contains(&ty),
+            Some("Queue" | "Sender" | "TimeValue" | "CmdResponse") => false,
+            // A `for` loop's iterator, which rustc names `iter`.
+            Some(ty) if ty.starts_with("Range") || ty == "StepBy" || ty == "Rev" => false,
+            _ => want.is_empty(),
+        };
+        let mut matching = locals.iter().filter(|l| fits(l.ty.as_deref()));
+        let local = matching.next()?;
+        if matching.next().is_some() || !is_ident(&local.name) {
+            return None;
+        }
+        Some(local.name.clone())
+    }
+
     fn fresh(&mut self, base: &str, numbered: bool) -> String {
         let mut candidate = if numbered {
             format!("{base}0")
@@ -1101,8 +1294,8 @@ impl<'f, 'a> Func<'f, 'a> {
         } else {
             writeln!(
                 text,
-                "unsafe fn func_{}({}){ret} {{",
-                f.index,
+                "unsafe fn {}({}){ret} {{",
+                self.file.helper_name(f.index),
                 params.join(", ")
             )
             .unwrap();
@@ -1192,8 +1385,31 @@ impl<'f, 'a> Func<'f, 'a> {
         for _ in 0..self.depth {
             self.out.push_str("    ");
         }
-        self.out.push_str(text);
+        if !self.pending.is_empty() {
+            let notes = std::mem::take(&mut self.pending).join(", ");
+            // After an opening brace, `rustfmt` would move it into the block: above, then.
+            if text.ends_with('{') {
+                writeln!(self.out, "// {notes}").unwrap();
+                for _ in 0..self.depth {
+                    self.out.push_str("    ");
+                }
+                self.out.push_str(text);
+            } else {
+                write!(self.out, "{text} // {notes}").unwrap();
+            }
+        } else {
+            self.out.push_str(text);
+        }
         self.out.push('\n');
+    }
+
+    /// Say where call `c` was made after the next line printed, which makes it.
+    fn note(&mut self, c: CallId) {
+        if let Some(note) = self.file.notes.get(&c)
+            && !self.pending.contains(note)
+        {
+            self.pending.push(note.clone());
+        }
     }
 
     fn block(&mut self, stmts: &[Stmt], mode: &mut Mode) {
@@ -1215,6 +1431,7 @@ impl<'f, 'a> Func<'f, 'a> {
 
     /// Name an inlined call's results after the call, for the `if` that reads them.
     fn inline(&mut self, c: CallId) {
+        self.note(c);
         match &self.calls()[c].kind {
             HostKind::Command { path, args } => {
                 let args: Vec<String> = args.iter().map(|a| self.arg(a, false)).collect();
@@ -1246,6 +1463,8 @@ impl<'f, 'a> Func<'f, 'a> {
             self.line(line);
             *mode = want;
         }
+        // The call is on the next line, not `set_fail_mode`'s.
+        self.note(c);
     }
 
     fn nested(&mut self, open: &str, body: &[Stmt], mode: &mut Mode) {
@@ -1569,7 +1788,11 @@ impl<'f, 'a> Func<'f, 'a> {
                     .iter()
                     .map(|a| self.expr(a, Some(&wasm_rt(a.ty()))).text)
                     .collect();
-                let call = format!("unsafe {{ func_{f}({}) }}", args.join(", "));
+                let call = format!(
+                    "unsafe {{ {}({}) }}",
+                    self.file.helper_name(*f),
+                    args.join(", ")
+                );
                 match results.first() {
                     Some(v) => {
                         self.var_rt.insert(*v, wasm_rt(self.file.vars[*v].ty));
@@ -1663,6 +1886,12 @@ impl<'f, 'a> Func<'f, 'a> {
             None => format!("{call_text};"),
         };
 
+        if !matches!(
+            call.kind,
+            HostKind::Command { .. } | HostKind::RawCommand(_)
+        ) {
+            self.note(c);
+        }
         match &call.kind {
             HostKind::Command { path, args } => {
                 self.switch_mode(c, mode);
@@ -1794,8 +2023,20 @@ impl<'f, 'a> Func<'f, 'a> {
             let index = self.expr(port, Some(&Rt::Int(IntegerKind::I32))).text;
             return format!("{direction}!({}, {index})", ty.rust());
         };
+        let sending = direction == "serial_out";
+        if let Some(name) = self.port_names.get(&(sending, index)) {
+            return name.clone();
+        }
+        let source = self
+            .file
+            .symbols
+            .and_then(|symbols| symbols.port(sending, index))
+            .filter(|name| is_ident(name))
+            .map(str::to_string);
         // `-1` is a port only a broken module names; it still needs a name.
-        let name = if index < 0 {
+        let name = if let Some(name) = source {
+            self.fresh(&name, false)
+        } else if index < 0 {
             format!("{direction}_neg{}", index.unsigned_abs())
         } else {
             format!("{direction}_{index}")
@@ -1803,6 +2044,7 @@ impl<'f, 'a> Func<'f, 'a> {
         self.ports
             .entry(name.clone())
             .or_insert_with(|| format!("{direction}!({}, {index})", ty.rust()));
+        self.port_names.insert((sending, index), name.clone());
         name
     }
 

@@ -436,7 +436,13 @@ impl Resolver {
                     call.command,
                     args,
                     trees[index..=call.args].iter().cloned().collect(),
-                    quote! { unsafe { fprime_core::command(&__FPRIME_CMD) } },
+                    // On the author's own span, so its debug info names the line the command
+                    // is on: rustc gives code with the expansion's span (what `quote!` and
+                    // `located_at` both give) the line of `#[fprime_main]`, above the
+                    // function. A proc macro's input resolves as `call_site` does.
+                    quote_spanned! { trees[index].span() =>
+                        unsafe { fprime_core::command(&__FPRIME_CMD) }
+                    },
                 )
             {
                 encoded.extend(buffer);

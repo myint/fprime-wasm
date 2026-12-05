@@ -269,6 +269,9 @@ pub struct Exec<'m> {
     /// the panic handler behind it.
     rust_panics: HashSet<u32>,
     inline_stack: Vec<u32>,
+    /// The code offsets of the `call`s being followed, outermost first: the first is
+    /// where in the function being decompiled the call is.
+    sites: Vec<u32>,
     /// What is left of [`UNROLL_FUEL`]. Not part of [`Ctx`]: undoing a loop pass must
     /// not refund it.
     unroll_fuel: usize,
@@ -296,6 +299,7 @@ impl<'m> Exec<'m> {
             panics: panic_kinds(module),
             rust_panics: rust_panics(module),
             inline_stack: Vec::new(),
+            sites: Vec::new(),
             unroll_fuel: UNROLL_FUEL,
             sp: module.stack_pointer(),
             frame: 0,
@@ -708,7 +712,11 @@ impl<'m> Exec<'m> {
                 }
                 st.live = false;
             }
-            Op::Call(f) => self.call(*f, st, out),
+            Op::Call(f, at) => {
+                self.sites.push(*at);
+                self.call(*f, st, out);
+                self.sites.pop();
+            }
             Op::CallIndirect(type_index) => {
                 let _index = self.pop(st);
                 self.warn(
@@ -790,7 +798,7 @@ impl<'m> Exec<'m> {
             }
         };
         let callee = |instr: &Instr| match instr {
-            Instr::Op(Op::Call(f)) => Some(*f),
+            Instr::Op(Op::Call(f, _)) => Some(*f),
             _ => None,
         };
 
@@ -1669,6 +1677,7 @@ impl<'m> Exec<'m> {
         self.ctx.calls.push(HostCall {
             kind,
             checked: false,
+            site: self.sites.first().copied(),
         });
         let id = self.ctx.calls.len() - 1;
         out.push(Stmt::Host(id));
@@ -2565,19 +2574,19 @@ pub fn panic_kinds(module: &Module) -> HashMap<u32, PanicKind> {
                 .filter(|op| !matches!(op, Op::Unreachable | Op::Nop))
                 .collect();
             let kind = match ops.as_slice() {
-                [Op::LocalGet(0), Op::Call(g)] if !function.ty.params.is_empty() => {
+                [Op::LocalGet(0), Op::Call(g, _)] if !function.ty.params.is_empty() => {
                     match kinds.get(g) {
                         Some(PanicKind::Param) => Some(PanicKind::Param),
                         Some(PanicKind::Const(c)) => Some(PanicKind::Const(*c)),
                         None => None,
                     }
                 }
-                [Op::I32Const(c), Op::Call(g)] => match kinds.get(g) {
+                [Op::I32Const(c), Op::Call(g, _)] => match kinds.get(g) {
                     Some(PanicKind::Param) => Some(PanicKind::Const(*c)),
                     Some(PanicKind::Const(k)) => Some(PanicKind::Const(*k)),
                     None => None,
                 },
-                [Op::Call(g)] | [Op::LocalGet(_), Op::Call(g)] => match kinds.get(g) {
+                [Op::Call(g, _)] | [Op::LocalGet(_), Op::Call(g, _)] => match kinds.get(g) {
                     Some(PanicKind::Const(k)) => Some(PanicKind::Const(*k)),
                     _ => None,
                 },
@@ -2666,7 +2675,7 @@ impl Diverge<'_> {
                     }
                     false
                 }
-                Instr::Op(Op::Call(f)) => !self.panics.contains(f),
+                Instr::Op(Op::Call(f, _)) => !self.panics.contains(f),
                 Instr::Op(Op::Br(d)) => {
                     self.reach(*d);
                     false

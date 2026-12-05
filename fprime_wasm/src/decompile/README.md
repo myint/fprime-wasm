@@ -156,6 +156,27 @@ telemetry field is a `u32` compared against `10`, not an `i32` load compared thr
     at an aligned offset from the stack pointer, as the original's was. `exec`
     folds alignment tests that inlined `memcpy`s make on the stack pointer.
 
+### Symbol files
+
+`symbols.rs` reads a `spacewasm` symbol file: the module as linked, DWARF intact, plus
+the `spacewasm.code` hash of the uplinked module's code and, after `wasm-opt`, the
+`spacewasm.offsets` map from each uplinked code byte to the linked byte it came from.
+A linked module that was never split is its own symbol file. `module` records the code
+offset of every `call`, and `exec` gives each host call the offset of the `call` in the
+function being decompiled (the outermost, when it came through inlined library code).
+Through the map and the DWARF line table, that is the line of the sequence that made
+it, which `render` writes after the call.
+
+Names come from the DWARF's variables, which rustc keys by declaration line. A host
+call's result is named after the one variable declared on its line whose type fits (a
+`CmdResponse` for a command's response, a `TimeValue` for `now()`, anything but a
+handle or a `for` loop's iterator for a value). A serial port is named after the
+`Queue` or `Sender` variable declared where `Queue::new` or `Sender::new` was inlined
+with its index. Functions not inlined take their `DW_TAG_subprogram` names.
+
+`#[fprime_main]` gives the `command` call of each const-encoded command the span of the
+command the author wrote, so its line is that command's and not the attribute's.
+
 ## Examples
 
 Both examples were built with `cargo build --release` against the test dictionary

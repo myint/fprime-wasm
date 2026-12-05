@@ -27,6 +27,11 @@ toml_edit = { version = "0.25.15", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 wasmparser = { version = "0.259", default-features = false, features = ["validate", "features"] }
+addr2line = { version = "0.25.1", default-features = false, features = ["std", "rustc-demangle"] }
+gimli = { version = "0.32.3", default-features = false, features = ["read", "endian-reader", "std"] }
+rustc-demangle = "0.1"
 
 [dev-dependencies]
+gimli = { version = "0.32.3", default-features = false, features = ["read", "endian-reader", "std", "write"] }
+wasm-encoder = "0.259"
 wat = "1.259.0"

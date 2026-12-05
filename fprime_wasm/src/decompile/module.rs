@@ -155,7 +155,9 @@ pub enum Op {
     BrIf(u32),
     BrTable(Vec<u32>, u32),
     Return,
-    Call(u32),
+    /// The function called, and where the `call` is: its byte offset into the code
+    /// section's contents, which is how a symbol file counts.
+    Call(u32, u32),
     CallIndirect(u32),
     Drop,
     Select,
@@ -188,6 +190,8 @@ pub enum Instr {
 #[derive(Debug, Clone)]
 pub struct Function {
     pub ty: FuncType,
+    /// Where its instructions lie, as byte offsets into the code section's contents.
+    pub code: std::ops::Range<u32>,
     /// Declared locals, after the parameters.
     pub locals: Vec<Ty>,
     pub body: Vec<Instr>,
@@ -307,6 +311,7 @@ pub fn read(bytes: &[u8]) -> Result<Module> {
     let mut types: Vec<FuncType> = Vec::new();
     let mut declared: Vec<u32> = Vec::new();
     let mut bodies = 0usize;
+    let mut code_start = 0u64;
 
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.context("not a readable Wasm module")? {
@@ -430,7 +435,10 @@ pub fn read(bytes: &[u8]) -> Result<Module> {
                     }
                 }
             }
+            Payload::CodeSectionStart { range, .. } => code_start = range.start,
             Payload::CodeSectionEntry(body) => {
+                let at = |offset: u64| (offset - code_start) as u32;
+                let code = at(body.range().start)..at(body.range().end);
                 let ty = declared
                     .get(bodies)
                     .and_then(|t| types.get(*t as usize))
@@ -448,10 +456,18 @@ pub fn read(bytes: &[u8]) -> Result<Module> {
                 let mut reader = body.get_operators_reader()?;
                 let mut ops = Vec::new();
                 while !reader.eof() {
-                    ops.push(reader.read()?);
+                    let (op, offset) = reader.read_with_offset()?;
+                    ops.push((op, at(offset)));
                 }
                 let body = structure(&ops, &types)?;
-                module.functions.push(Function { ty, locals, body });
+                // From its first instruction: the locals before it have no line.
+                let start = ops.first().map_or(code.start, |(_, at)| *at);
+                module.functions.push(Function {
+                    ty,
+                    code: start..code.end,
+                    locals,
+                    body,
+                });
             }
             _ => {}
         }
@@ -483,7 +499,7 @@ fn block_type(block: BlockType, types: &[FuncType]) -> Result<FuncType> {
 }
 
 /// Fold the flat operator list into nested [`Instr`]s.
-fn structure(ops: &[Operator<'_>], types: &[FuncType]) -> Result<Vec<Instr>> {
+fn structure(ops: &[(Operator<'_>, u32)], types: &[FuncType]) -> Result<Vec<Instr>> {
     enum Open {
         Block(FuncType),
         Loop(FuncType),
@@ -493,8 +509,11 @@ fn structure(ops: &[Operator<'_>], types: &[FuncType]) -> Result<Vec<Instr>> {
     let mut stack: Vec<(Open, Vec<Instr>)> = Vec::new();
     let mut current: Vec<Instr> = Vec::new();
 
-    for op in ops {
+    for (op, offset) in ops {
         match op {
+            Operator::Call { function_index } => {
+                current.push(Instr::Op(Op::Call(*function_index, *offset)))
+            }
             Operator::Block { blockty } => {
                 stack.push((Open::Block(block_type(*blockty, types)?), current));
                 current = Vec::new();
@@ -555,7 +574,7 @@ fn op_of(op: &Operator<'_>) -> Result<Op> {
             Op::BrTable(labels, targets.default())
         }
         Operator::Return => Op::Return,
-        Operator::Call { function_index } => Op::Call(*function_index),
+        Operator::Call { .. } => unreachable!("`structure` reads calls itself"),
         Operator::CallIndirect { type_index, .. } => Op::CallIndirect(*type_index),
         Operator::Drop => Op::Drop,
         Operator::Select | Operator::TypedSelect { .. } => Op::Select,

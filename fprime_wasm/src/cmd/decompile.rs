@@ -4,7 +4,7 @@ use super::cli::Decompile;
 use super::dictionary;
 use anyhow::{Context, Result};
 use fprime_test::project::Project;
-use fprime_wasm::decompile::{self, Options};
+use fprime_wasm::decompile::{self, Options, Symbols};
 use std::path::PathBuf;
 
 pub fn run(args: &Decompile) -> Result<bool> {
@@ -44,9 +44,12 @@ pub fn run(args: &Decompile) -> Result<bool> {
         |n| n.to_string_lossy().into_owned(),
     );
 
+    let symbols = symbols(args, &wasm)?;
+
     let decompiled = decompile::decompile(
         &wasm,
         dictionary.as_ref(),
+        symbols.as_ref(),
         &Options {
             crate_name,
             source_name,
@@ -67,4 +70,45 @@ pub fn run(args: &Decompile) -> Result<bool> {
         None => print!("{source}"),
     }
     Ok(true)
+}
+
+/// The symbol file given, or else the module's own: `<module>.sym` beside it, or in the
+/// `deps/` directory beside it, which is where `spacewasm link` writes it when Cargo links
+/// (Cargo copies only the module up out of `deps/`). A default that does not fit the module
+/// is only worth a warning: it may be left over from another build.
+fn symbols(args: &Decompile, wasm: &[u8]) -> Result<Option<Symbols>> {
+    if let Some(path) = &args.symbols {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+        let symbols = Symbols::parse(&bytes, wasm)
+            .with_context(|| format!("could not use the symbol file {}", path.display()))?;
+        return Ok(Some(symbols));
+    }
+    if args.no_symbols {
+        return Ok(None);
+    }
+    let beside = args.module.with_extension("sym");
+    let in_deps = args.module.file_name().map(|name| {
+        args.module
+            .with_file_name("deps")
+            .join(name)
+            .with_extension("sym")
+    });
+    let mut refused = Vec::new();
+    for path in std::iter::once(beside).chain(in_deps) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        match Symbols::parse(&bytes, wasm) {
+            Ok(symbols) => {
+                eprintln!("using the symbol file {}", path.display());
+                return Ok(Some(symbols));
+            }
+            Err(err) => refused.push(format!("{}: {err:#}", path.display())),
+        }
+    }
+    for why in refused {
+        eprintln!("warning: not using the symbol file {why}");
+    }
+    Ok(None)
 }

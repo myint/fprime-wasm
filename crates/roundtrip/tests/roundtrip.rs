@@ -74,6 +74,7 @@ fn decompiled(name: &str, dictionary: &Dictionary) -> String {
     decompile::decompile(
         &module(name),
         Some(dictionary),
+        None,
         &Options {
             crate_name: "roundtrip".into(),
             source_name: format!("{name}.wasm"),

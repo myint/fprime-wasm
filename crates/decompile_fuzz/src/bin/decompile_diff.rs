@@ -272,6 +272,7 @@ fn decompile_into(dictionary: &Dictionary, wasm: &Path, to: &Path, seed: u64) {
     let source = decompile::decompile(
         &bytes,
         Some(dictionary),
+        None,
         &Options {
             crate_name: "fuzzseq".into(),
             source_name: format!("s{seed}.wasm"),

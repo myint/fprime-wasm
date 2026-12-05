@@ -19,6 +19,7 @@ fn main_body(wat: &str, dictionary: Option<&Dictionary>) -> String {
     let out = decompile(
         &wasm,
         dictionary,
+        None,
         &Options {
             crate_name: "seq".into(),
             source_name: "test.wasm".into(),
@@ -198,6 +199,7 @@ fn a_module_without_main_is_an_error() {
     let err = decompile(
         &wasm,
         None,
+        None,
         &Options {
             crate_name: "seq".into(),
             source_name: "test.wasm".into(),
@@ -215,6 +217,7 @@ fn decompiled(wat: &str, dictionary: Option<&Dictionary>) -> anyhow::Result<Stri
     decompile(
         &wasm,
         dictionary,
+        None,
         &Options {
             crate_name: "seq".into(),
             source_name: "test.wasm".into(),
@@ -1884,5 +1887,393 @@ fn a_value_squared_over_and_over_is_named_not_spelled_out() {
         );
         assert!(source.len() < 100_000, "{init}: {} bytes", source.len());
         assert!(source.contains("rsleep("), "{source}");
+    }
+}
+
+// With a symbol file.
+
+mod with_symbols {
+    use super::*;
+    use crate::decompile::Symbols;
+    use gimli::write::{
+        Address, AttributeValue, DwarfUnit, EndianVec, LineProgram, LineString, Sections,
+    };
+    use gimli::{Encoding, Format, LineEncoding, LittleEndian};
+    use wasmparser::{Operator, Parser, Payload};
+
+    const FILE: &str = "src/bin/seq.rs";
+    const ROOT: &str = "/work/seqs";
+
+    /// What the DWARF says. Lines are of [`FILE`].
+    #[derive(Default)]
+    struct Debug {
+        /// The line of the `n`th `call` in the code section, in order.
+        call_lines: Vec<u64>,
+        /// `(name, type name, declared line)`, in `main`.
+        locals: Vec<(&'static str, &'static str, u64)>,
+        /// `(inlined function, constant first argument, call line)`, in `main`.
+        inlined: Vec<(&'static str, i64, u64)>,
+        /// A subprogram for defined function `n` (counted from the first one the module
+        /// defines): its mangled name and parameter names.
+        functions: Vec<(usize, &'static str, Vec<&'static str>)>,
+    }
+
+    /// The offsets, into the code section's contents, of each `call`, and of each defined
+    /// function's body.
+    fn code_offsets(wasm: &[u8]) -> (Vec<u64>, Vec<std::ops::Range<u64>>, u64) {
+        let mut calls = Vec::new();
+        let mut bodies = Vec::new();
+        let mut start = 0;
+        let mut end = 0;
+        for payload in Parser::new(0).parse_all(wasm) {
+            match payload.unwrap() {
+                Payload::CodeSectionStart { range, .. } => {
+                    start = range.start as u64;
+                    end = range.end as u64 - start;
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let mut reader = body.get_operators_reader().unwrap();
+                    let first = reader.original_position() as u64 - start;
+                    bodies.push(first..body.range().end as u64 - start);
+                    while !reader.eof() {
+                        let (op, at) = reader.read_with_offset().unwrap();
+                        if let Operator::Call { .. } = op {
+                            calls.push(at as u64 - start);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (calls, bodies, end)
+    }
+
+    /// `wasm` with `debug` as its DWARF: a module linked with debug info, which is its
+    /// own symbol file.
+    fn with_dwarf(wasm: &[u8], debug: &Debug) -> Vec<u8> {
+        let (calls, bodies, code_len) = code_offsets(wasm);
+        let encoding = Encoding {
+            format: Format::Dwarf32,
+            version: 4,
+            address_size: 4,
+        };
+        let mut dwarf = DwarfUnit::new(encoding);
+        let mut program = LineProgram::new(
+            encoding,
+            LineEncoding::default(),
+            LineString::String(ROOT.into()),
+            None,
+            LineString::String(FILE.into()),
+            None,
+        );
+        let dir = program.default_directory();
+        let file = program.add_file(LineString::String(FILE.into()), dir, None);
+        program.begin_sequence(Some(Address::Constant(0)));
+        for (at, line) in calls.iter().zip(&debug.call_lines) {
+            program.row().address_offset = *at;
+            program.row().file = file;
+            program.row().line = *line;
+            program.generate_row();
+        }
+        program.end_sequence(code_len);
+        dwarf.unit.line_program = program;
+
+        let root = dwarf.unit.root();
+        let entry = dwarf.unit.get_mut(root);
+        entry.set(gimli::DW_AT_name, AttributeValue::String(FILE.into()));
+        entry.set(gimli::DW_AT_comp_dir, AttributeValue::String(ROOT.into()));
+        entry.set(
+            gimli::DW_AT_low_pc,
+            AttributeValue::Address(Address::Constant(0)),
+        );
+        entry.set(gimli::DW_AT_high_pc, AttributeValue::Udata(code_len));
+        entry.set(gimli::DW_AT_stmt_list, AttributeValue::LineProgramRef);
+
+        let main = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
+        let range = bodies[0].clone();
+        let e = dwarf.unit.get_mut(main);
+        e.set(gimli::DW_AT_name, AttributeValue::String("main".into()));
+        e.set(
+            gimli::DW_AT_low_pc,
+            AttributeValue::Address(Address::Constant(range.start)),
+        );
+        e.set(
+            gimli::DW_AT_high_pc,
+            AttributeValue::Udata(range.end - range.start),
+        );
+
+        let mut types = std::collections::HashMap::new();
+        for (name, ty, line) in &debug.locals {
+            let ty = *types.entry(*ty).or_insert_with(|| {
+                let t = dwarf.unit.add(root, gimli::DW_TAG_structure_type);
+                dwarf.unit.get_mut(t).set(
+                    gimli::DW_AT_name,
+                    AttributeValue::String(ty.as_bytes().to_vec()),
+                );
+                t
+            });
+            let v = dwarf.unit.add(main, gimli::DW_TAG_variable);
+            let e = dwarf.unit.get_mut(v);
+            e.set(
+                gimli::DW_AT_name,
+                AttributeValue::String(name.as_bytes().to_vec()),
+            );
+            e.set(
+                gimli::DW_AT_decl_file,
+                AttributeValue::FileIndex(Some(file)),
+            );
+            e.set(gimli::DW_AT_decl_line, AttributeValue::Udata(*line));
+            e.set(gimli::DW_AT_type, AttributeValue::UnitRef(ty));
+        }
+        for (function, arg, line) in &debug.inlined {
+            let origin = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
+            dwarf.unit.get_mut(origin).set(
+                gimli::DW_AT_linkage_name,
+                AttributeValue::String(function.as_bytes().to_vec()),
+            );
+            let call = dwarf.unit.add(main, gimli::DW_TAG_inlined_subroutine);
+            let e = dwarf.unit.get_mut(call);
+            e.set(
+                gimli::DW_AT_abstract_origin,
+                AttributeValue::UnitRef(origin),
+            );
+            e.set(
+                gimli::DW_AT_call_file,
+                AttributeValue::FileIndex(Some(file)),
+            );
+            e.set(gimli::DW_AT_call_line, AttributeValue::Udata(*line));
+            let p = dwarf.unit.add(call, gimli::DW_TAG_formal_parameter);
+            dwarf
+                .unit
+                .get_mut(p)
+                .set(gimli::DW_AT_const_value, AttributeValue::Sdata(*arg));
+        }
+        for (n, name, params) in &debug.functions {
+            let range = bodies[*n].clone();
+            let f = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
+            let e = dwarf.unit.get_mut(f);
+            e.set(
+                gimli::DW_AT_linkage_name,
+                AttributeValue::String(name.as_bytes().to_vec()),
+            );
+            e.set(
+                gimli::DW_AT_low_pc,
+                AttributeValue::Address(Address::Constant(range.start)),
+            );
+            e.set(
+                gimli::DW_AT_high_pc,
+                AttributeValue::Udata(range.end - range.start),
+            );
+            for param in params {
+                let p = dwarf.unit.add(f, gimli::DW_TAG_formal_parameter);
+                dwarf.unit.get_mut(p).set(
+                    gimli::DW_AT_name,
+                    AttributeValue::String(param.as_bytes().to_vec()),
+                );
+            }
+        }
+
+        let mut sections = Sections::new(EndianVec::new(LittleEndian));
+        dwarf.write(&mut sections).unwrap();
+        let mut out = wasm.to_vec();
+        sections
+            .for_each(|id, data| {
+                if !data.slice().is_empty() {
+                    use wasm_encoder::{CustomSection, Section};
+                    CustomSection {
+                        name: id.name().into(),
+                        data: data.slice().into(),
+                    }
+                    .append_to(&mut out);
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        out
+    }
+
+    fn decompiled_with(wat: &str, debug: &Debug) -> String {
+        let wasm = wat::parse_str(wat).expect("valid wat");
+        let symbols = Symbols::parse(&with_dwarf(&wasm, debug), &wasm).expect("symbols");
+        let dictionary = dictionary();
+        decompile(
+            &wasm,
+            Some(&dictionary),
+            Some(&symbols),
+            &Options {
+                crate_name: "seq".into(),
+                source_name: "test.wasm".into(),
+            },
+        )
+        .expect("decompiles")
+        .source
+    }
+
+    const SERVE: &str = r#"
+(module
+  (import "fprime_v1" "serial_recv" (func $recv (param i32 i32 i32 i32 i32) (result i32)))
+  (import "fprime_v1" "serial_send" (func $send (param i32 i32 i32)))
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "main")
+    (drop (call $recv (i32.const 0) (i32.const 64) (i32.const 4) (i32.const 80) (i32.const 0)))
+    (call $send (i32.const 0) (i32.const 64) (i32.const 4))
+    (if (call $cmd (i32.const 16) (i32.const 13))
+      (then (call $send (i32.const 0) (i32.const 64) (i32.const 4)))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#;
+
+    fn serve_debug() -> Debug {
+        Debug {
+            call_lines: vec![12, 13, 14, 15],
+            locals: vec![
+                ("requests", "Queue<u32, 4>", 9),
+                ("replies", "Sender<u32, 4>", 10),
+                ("request", "u32", 12),
+                ("iter", "Range<u32>", 11),
+                ("dp", "CmdResponse", 14),
+            ],
+            inlined: vec![
+                (
+                    "_RNvMNtCs1_11fprime_core6serialINtB2_5QueuemKj4_E3newCs2_3seq",
+                    0,
+                    9,
+                ),
+                (
+                    "_RNvMs_NtCs1_11fprime_core6serialINtB4_6SendermKj4_E3newCs2_3seq",
+                    0,
+                    10,
+                ),
+            ],
+            functions: vec![],
+        }
+    }
+
+    #[test]
+    fn names_ports_and_values_as_the_source_did() {
+        let source = decompiled_with(SERVE, &serve_debug());
+        assert!(
+            source.contains("let requests = serial_in!(u32, 0);"),
+            "{source}"
+        );
+        assert!(
+            source.contains("let replies = serial_out!(u32, 0);"),
+            "{source}"
+        );
+        assert!(
+            source.contains("let request = requests.recv_block(); // line 12"),
+            "{source}"
+        );
+        assert!(
+            source.contains("replies.send(request); // line 13"),
+            "{source}"
+        );
+        // Written into its `if`, the response has no binding to name.
+        assert!(
+            source.contains("    // line 14\n    if Ref.dpDemo.Dp("),
+            "{source}"
+        );
+        assert!(source.contains("of `src/bin/seq.rs`"), "{source}");
+    }
+
+    #[test]
+    fn a_line_that_declares_two_values_names_neither() {
+        let mut debug = serve_debug();
+        debug.locals.push(("other", "u32", 12));
+        let source = decompiled_with(SERVE, &debug);
+        assert!(
+            source.contains("let received = requests.recv_block();"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn a_call_written_into_its_if_says_its_line_above_it() {
+        let source = decompiled_with(
+            r#"
+(module
+  (import "fprime_v1" "cmd" (func $cmd (param i32 i32) (result i32)))
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (if (i32.eqz (call $cmd (i32.const 16) (i32.const 13)))
+      (then (call $rsleep (i64.const 5)))))
+  (data (i32.const 16) "\00\00\0a\11\00\00\00\00\00\00\00\02\00"))
+"#,
+            &Debug {
+                call_lines: vec![20, 21],
+                ..Debug::default()
+            },
+        );
+        assert!(
+            source.contains(
+                "    // line 20\n    if Ref.dpDemo.Dp(IMMEDIATE, 2, PROC_TYPE_NONE) == CmdResponse::Ok {\n        rsleep(5); // line 21\n"
+            ),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn names_a_helper_and_its_parameters() {
+        // Recursive, so decompiled on its own rather than inlined.
+        let wat = r#"
+(module
+  (import "fprime_v1" "rsleep" (func $rsleep (param i64)))
+  (memory 1)
+  (func (export "main")
+    (call $wait (i32.load (i32.const 70000))))
+  (func $wait (param $n i32)
+    (if (local.get $n)
+      (then
+        (call $rsleep (i64.extend_i32_u (local.get $n)))
+        (call $wait (i32.sub (local.get $n) (i32.const 1)))))))
+"#;
+        let plain = decompiled(wat, Some(&dictionary())).expect("decompiles");
+        assert!(plain.contains("unsafe fn func_2(t1: i32)"), "{plain}");
+        let source = decompiled_with(
+            wat,
+            &Debug {
+                call_lines: vec![5, 30, 31],
+                functions: vec![(1, "_RNvCs2_3seq12wait_a_while", vec!["micros"])],
+                ..Debug::default()
+            },
+        );
+        assert!(
+            source.contains("unsafe fn wait_a_while(micros: i32)"),
+            "{source}"
+        );
+        assert!(source.contains("unsafe { wait_a_while("), "{source}");
+        assert!(
+            source.contains("rsleep(micros as u32 as u64); // line 30"),
+            "{source}"
+        );
+        assert!(!source.contains("func_"), "{source}");
+    }
+
+    #[test]
+    fn symbols_for_another_build_are_refused() {
+        let wasm = wat::parse_str(SERVE).unwrap();
+        let symbols = with_dwarf(&wasm, &serve_debug());
+        let other = wat::parse_str(&SERVE.replace("(i32.const 13)", "(i32.const 12)")).unwrap();
+        let err = Symbols::parse(&symbols, &other).err().expect("refused");
+        assert!(err.to_string().contains("no `spacewasm.code`"), "{err}");
+
+        // Split, its hash says which code it is for.
+        let mut split = symbols.clone();
+        use wasm_encoder::{CustomSection, Section};
+        CustomSection {
+            name: "spacewasm.code".into(),
+            data: vec![0; 8].into(),
+        }
+        .append_to(&mut split);
+        let err = Symbols::parse(&split, &wasm).err().expect("refused");
+        assert!(err.to_string().contains("another build"), "{err}");
+    }
+
+    #[test]
+    fn symbols_without_debug_info_are_refused() {
+        let wasm = wat::parse_str(SERVE).unwrap();
+        let err = Symbols::parse(&wasm, &wasm).err().expect("refused");
+        assert!(err.to_string().contains("no debug info"), "{err}");
     }
 }

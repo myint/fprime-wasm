@@ -147,6 +147,16 @@ pub struct Decompile {
     /// Where to write the Rust. Defaults to standard output.
     #[arg(long, short, value_name = "PATH")]
     pub output: Option<PathBuf>,
+
+    /// The module's `spacewasm` symbol file, to name functions and variables as the
+    /// source did and say which line made each call. Defaults to `<module>.sym` beside
+    /// the module, when there is one.
+    #[arg(long, value_name = "PATH", conflicts_with = "no_symbols")]
+    pub symbols: Option<PathBuf>,
+
+    /// Ignore a `<module>.sym` beside the module.
+    #[arg(long)]
+    pub no_symbols: bool,
 }
 
 #[cfg(test)]

@@ -30,6 +30,7 @@ mod memory;
 mod module;
 mod render;
 mod sym;
+mod symbols;
 mod tidy;
 
 #[cfg(test)]
@@ -37,6 +38,8 @@ mod tests;
 
 use anyhow::{Context, Result};
 use fprime_dictionary::Dictionary;
+
+pub use symbols::Symbols;
 
 pub struct Options {
     /// The crate the sequence imports its dictionary API from: `use <crate>::*;`.
@@ -51,9 +54,12 @@ pub struct Decompiled {
     pub warnings: Vec<String>,
 }
 
+/// `wasm` back into Rust. With its `symbols`, helpers and variables are named as the
+/// source named them, and each call says which line of the source made it.
 pub fn decompile(
     wasm: &[u8],
     dictionary: Option<&Dictionary>,
+    symbols: Option<&Symbols>,
     options: &Options,
 ) -> Result<Decompiled> {
     let module = module::read(wasm)?;
@@ -93,6 +99,7 @@ pub fn decompile(
         options.crate_name.clone(),
         options.source_name.clone(),
         warnings.clone(),
+        symbols,
     );
     let source = file.render(&module, &functions, main);
     Ok(Decompiled { source, warnings })

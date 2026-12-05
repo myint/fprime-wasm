@@ -448,6 +448,7 @@ pub fn check_quiet(wasm: &[u8], dictionary: Option<&'static Dictionary>) -> Resu
                 decompile::decompile(
                     &wasm,
                     dictionary,
+                    None,
                     &Options {
                         crate_name: "fuzz".into(),
                         source_name: "fuzz.wasm".into(),
